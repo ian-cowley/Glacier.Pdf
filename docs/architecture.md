@@ -3,6 +3,16 @@
 `Glacier.Pdf` separates low-level document parsing, visual glyph recovery, contextual disambiguation, and stealth-text sanitization into pure managed `.NET 10` stages with zero native dependencies.
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart LR
     In["PDF / HTML / Font Bytes"] --> Parse["PdfDocumentParser / CompactHtmlDocument"]
     Parse --> FontNorm["WoffDecoder + SfntFontParser"]
@@ -12,6 +22,16 @@ flowchart LR
     Fine --> Ctx["ContextualGlyphRefiner"]
     Ctx --> San["TextSanitizer (Glacier.Scrape)"]
     San --> Out["DocumentExtractionResult + PNG Sheet"]
+
+    style In fill:#131419,stroke:#8b93a3,color:#e5e7eb
+    style Parse fill:#181a20,stroke:#10b981,color:#e5e7eb
+    style FontNorm fill:#181a20,stroke:#10b981,color:#e5e7eb
+    style Raster fill:#181a20,stroke:#06b6d4,color:#e5e7eb
+    style Gemm fill:#181a20,stroke:#8b5cf6,color:#e5e7eb
+    style Fine fill:#181a20,stroke:#06b6d4,color:#e5e7eb
+    style Ctx fill:#181a20,stroke:#06b6d4,color:#e5e7eb
+    style San fill:#181a20,stroke:#10b981,color:#e5e7eb
+    style Out fill:#181a20,stroke:#06b6d4,color:#e5e7eb
 ```
 
 ## Module Responsibilities

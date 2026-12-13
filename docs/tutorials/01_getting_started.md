@@ -48,4 +48,10 @@ Inspect any `.ttf`, `.otf`, `.woff`, or `.woff2` file and export a `1024px`-wide
 dotnet run --no-build -c Release --project src/Glacier.Pdf.Cli -- inspect font.woff2 --glyph-sheet sheet.png --json
 ```
 
+Or run the offline self-contained sample app:
+
+```powershell
+dotnet run --project samples/Glacier.Pdf.Demo/Glacier.Pdf.Demo.csproj -c Release
+```
+
 Next, read the [User Manual](../manual.md) for all API options and CLI flags.

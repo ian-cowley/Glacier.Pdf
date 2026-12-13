@@ -1,3 +1,5 @@
+![Glacier.Pdf Banner](assets/banner.jpg)
+
 # Glacier.Pdf
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
@@ -9,6 +11,8 @@
 `Glacier.Pdf` provides pure C# `.NET 10+` PDF reading, object-stream and content-stream parsing, corrupt-`/ToUnicode` visual glyph recovery, HTML `@font-face` extraction, and document-level sanitization in one Native AOT assembly.
 
 Use [`Glacier.Graphics`](https://github.com/ian-cowley/Glacier.Graphics) (`Glacier.Graphics.Pdf`) when writing new vector PDF 1.7 documents, and use `Glacier.Pdf` when reading, inspecting, sanitizing, or visually recovering text from existing PDF and HTML files.
+
+![Glacier.Pdf Overview](assets/overview.jpg)
 
 ## Quick Start
 
@@ -69,7 +73,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands.
 - [Tutorial 01: Getting Started](docs/tutorials/01_getting_started.md) — build, extract PDF/HTML text, and export a glyph contact sheet PNG
 - [User Manual](docs/manual.md) — extraction APIs, `DocumentExtractionOptions`, `FontIntegrityReport`, and `glacier-pdf` CLI flags
 - [Architecture](docs/architecture.md) — parsing, visual classification pipeline, and sanitization stages
-- [Benchmarks](docs/benchmarks.md) and [Changelog](CHANGELOG.md) — executed Release telemetry and release notes
+- [Benchmarks](docs/benchmarks.md), [Demo Sample](samples/Glacier.Pdf.Demo/Program.cs), and [Changelog](CHANGELOG.md) — executed Release telemetry, offline sample, and release notes
 
 ## Part of the Glacier Ecosystem
 
