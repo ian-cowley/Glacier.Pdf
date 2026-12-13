@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="src/Glacier.Pdf/Glacier.Pdf.csproj" />
+  <Project Path="src/Glacier.Pdf.Cli/Glacier.Pdf.Cli.csproj" />
+  <Project Path="tests/Glacier.Pdf.Tests/Glacier.Pdf.Tests.csproj" />
+  <Project Path="benchmarks/Glacier.Pdf.Benchmarks/Glacier.Pdf.Benchmarks.csproj" />
+</Solution>

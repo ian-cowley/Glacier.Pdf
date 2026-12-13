@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TieredPGO>true</TieredPGO>
+    <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
+
+    <PackageId>Glacier.Pdf</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>Ian Cowley</Authors>
+    <Company>Glacier Software</Company>
+    <Description>Pure C# .NET 10 Native AOT PDF object/content extractor, corrupt-ToUnicode visual glyph recovery engine (AVX-512 GEMM + Glacier.Graphics), HTML font-face extractor, and document sanitization pipeline.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/ian-cowley/Glacier.Pdf</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ian-cowley/Glacier.Pdf.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Condition="Exists('..\..\README.md')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Glacier.Pdf.Tests" />
+    <InternalsVisibleTo Include="Glacier.Pdf.Benchmarks" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('../../../Glacier.Graphics/src/Glacier.Graphics/Glacier.Graphics.csproj') and '$(UseLocalProjectReferences)' != 'false'">
+    <ProjectReference Include="../../../Glacier.Graphics/src/Glacier.Graphics/Glacier.Graphics.csproj" />
+    <ProjectReference Include="../../../Glacier.Tensor/src/Glacier.Tensor/Glacier.Tensor.csproj" />
+    <ProjectReference Include="../../../Glacier.Vector/src/Glacier.Vector/Glacier.Vector.csproj" />
+    <ProjectReference Include="../../../Glacier.Scrape/src/Glacier.Scrape/Glacier.Scrape.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('../../../Glacier.Graphics/src/Glacier.Graphics/Glacier.Graphics.csproj') or '$(UseLocalProjectReferences)' == 'false'">
+    <PackageReference Include="Glacier.Graphics" />
+    <PackageReference Include="Glacier.Tensor" />
+    <PackageReference Include="Glacier.Vector" />
+    <PackageReference Include="Glacier.Scrape" />
+  </ItemGroup>
+
+</Project>

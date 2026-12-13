@@ -1,0 +1,872 @@
+namespace Glacier.Pdf.Documents;
+
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using Glacier.Graphics.Text;
+using Glacier.Pdf.Fonts;
+using Glacier.Pdf.Recognition;
+using Glacier.Scrape.Sanitization;
+
+/// <summary>
+/// Extracts readable text from PDF documents, filters hidden text-operator artifacts,
+/// detects corrupt <c>/ToUnicode</c> mappings, and recovers text visually via <see cref="GlyphClassifier"/>.
+/// </summary>
+public static class PdfTextExtractor
+{
+    public static DocumentExtractionResult ExtractFile(string pdfPath, DocumentExtractionOptions? options = null)
+    {
+        byte[] bytes = File.ReadAllBytes(pdfPath);
+        return ExtractBytes(bytes, options);
+    }
+
+    public static DocumentExtractionResult ExtractBytes(byte[] pdfBytes, DocumentExtractionOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(pdfBytes);
+        options ??= new DocumentExtractionOptions();
+        ReferenceFontBank bank = options.ResolveBank();
+        PdfDocumentParser doc = PdfDocumentParser.Open(pdfBytes);
+
+        var result = new DocumentExtractionResult
+        {
+            ExtractedText = string.Empty,
+            SourceKind = "PDF",
+        };
+
+        PdfDict? catalog = doc.ResolveDict(doc.Trailer.GetOrDefault("Root"));
+        PdfDict? pagesRoot = catalog is not null ? doc.ResolveDict(catalog.GetOrDefault("Pages")) : null;
+        if (pagesRoot is null)
+        {
+            result.Warnings.Add("PDF catalog/Pages root could not be resolved.");
+            return result;
+        }
+
+        var pageNodes = new List<(PdfDict pageDict, PdfDict? inheritedResources)>();
+        CollectPages(doc, pagesRoot, inheritedResources: null, pageNodes);
+
+        var fontCache = new Dictionary<int, PdfFontInfo>();
+        var runs = new List<PdfTextRun>();
+
+        for (int p = 0; p < pageNodes.Count; p++)
+        {
+            if (p > 0)
+            {
+                runs.Add(PdfTextRun.PageBreak());
+            }
+
+            var (pageDict, inheritedRes) = pageNodes[p];
+            PdfDict? resources = MergeResources(doc, inheritedRes, doc.ResolveDict(pageDict.GetOrDefault("Resources")));
+            byte[] contentBytes = ReadPageContents(doc, pageDict);
+
+            var interpreter = new PageContentInterpreter(doc, resources, fontCache, runs);
+            interpreter.Execute(contentBytes);
+        }
+
+        var usedGidsByFont = new Dictionary<int, HashSet<ushort>>();
+        foreach (PdfTextRun run in runs)
+        {
+            if (run.IsBreak || run.Font is null) continue;
+            if (!usedGidsByFont.TryGetValue(run.Font.UniqueKey, out var set))
+            {
+                set = [];
+                usedGidsByFont[run.Font.UniqueKey] = set;
+            }
+            foreach (uint code in DecodeCodes(run.RawBytes, run.Font))
+            {
+                if (run.Font.TryResolveGlyphId(code, out ushort gid) && gid != 0)
+                {
+                    set.Add(gid);
+                }
+            }
+        }
+
+        foreach (PdfFontInfo fontInfo in fontCache.Values)
+        {
+            if (fontInfo.EmbeddedFontBytes is { Length: > 0 } fontBytes)
+            {
+                try
+                {
+                    usedGidsByFont.TryGetValue(fontInfo.UniqueKey, out var extraGids);
+                    fontInfo.Classification = GlyphClassifier.ClassifyFont(fontBytes, bank, extraGids);
+
+                    FontClassificationResult cls = fontInfo.Classification;
+                    EvaluateToUnicodeIntegrity(fontInfo, cls);
+                    int nonBlank = cls.Predictions.Values.Count(static p => !p.IsBlank);
+                    double meanConf = nonBlank > 0
+                        ? cls.Predictions.Values.Where(static p => !p.IsBlank).Average(static p => p.Confidence)
+                        : 1.0;
+
+                    result.Fonts.Add(new FontIntegrityReport(
+                        fontInfo.BaseFontName,
+                        cls.ParsedFont.FamilyName,
+                        cls.HasRemappedCmap,
+                        cls.Calibration.IsMonospaced,
+                        cls.ParsedFont.CodePointToGlyphId.Count,
+                        cls.Predictions.Count,
+                        cls.PuaRatio,
+                        cls.MismatchRatio,
+                        cls.InconsistentPostNameCount,
+                        meanConf));
+                }
+                catch (Exception ex)
+                {
+                    result.Warnings.Add($"Could not classify embedded font '{fontInfo.BaseFontName}': {ex.Message}");
+                }
+            }
+            else
+            {
+                result.Fonts.Add(new FontIntegrityReport(
+                    fontInfo.BaseFontName,
+                    fontInfo.BaseFontName,
+                    HasRemappedCmap: false,
+                    IsMonospaced: false,
+                    MappedGlyphCount: fontInfo.ToUnicode.Count,
+                    ClassifiedGlyphCount: 0,
+                    PuaGlyphRatio: 0,
+                    VisualMismatchRatio: 0,
+                    InconsistentPostNameCount: 0,
+                    MeanConfidence: 1.0));
+            }
+        }
+
+        foreach (PdfFontInfo fontInfo in fontCache.Values)
+        {
+            if (fontInfo.Classification is null) continue;
+            if (!fontInfo.Classification.HasRemappedCmap && !options.ForceVisualRecovery) continue;
+
+            var tokenStream = new List<DocumentGlyphToken>();
+            foreach (PdfTextRun run in runs)
+            {
+                if (run.IsBreak)
+                {
+                    tokenStream.Add(new DocumentGlyphToken(null, run.LiteralBreak));
+                    continue;
+                }
+                if (run.IsHidden && options.RemoveHiddenText) continue;
+                if (!ReferenceEquals(run.Font, fontInfo)) continue;
+
+                foreach (uint code in DecodeCodes(run.RawBytes, fontInfo))
+                {
+                    if (fontInfo.TryResolveGlyphId(code, out ushort gid))
+                    {
+                        tokenStream.Add(new DocumentGlyphToken(gid, string.Empty));
+                    }
+                }
+            }
+
+            ContextualGlyphRefiner.Refine(tokenStream, fontInfo.Classification.Predictions);
+        }
+
+        var sb = new StringBuilder();
+        foreach (PdfTextRun run in runs)
+        {
+            if (run.IsBreak)
+            {
+                sb.Append(run.LiteralBreak);
+                continue;
+            }
+
+            string decoded = DecodeRunText(run, options.ForceVisualRecovery);
+            if (run.IsHidden)
+            {
+                string preview = decoded.Trim();
+                if (preview.Length > 120) preview = preview[..117] + "...";
+                if (!string.IsNullOrEmpty(preview))
+                {
+                    result.Findings.Add(new SanitizationFinding(
+                        run.HiddenCategory,
+                        run.HiddenReason,
+                        preview,
+                        Removed: options.RemoveHiddenText));
+                }
+
+                if (options.RemoveHiddenText)
+                {
+                    continue;
+                }
+            }
+
+            sb.Append(decoded);
+        }
+
+        TextSanitizationResult sanitized = TextSanitizer.Sanitize(
+            sb.ToString(),
+            new TextSanitizationOptions
+            {
+                RemoveStealthUnicode = true,
+                DetectPolicyNotices = true,
+                PreservePolicyNotices = options.PreservePolicyNotices,
+            });
+
+        result.Findings.AddRange(sanitized.Findings);
+
+        return new DocumentExtractionResult
+        {
+            ExtractedText = sanitized.SanitizedText,
+            SourceKind = result.SourceKind,
+            PolicyNoticeDetected = sanitized.PolicyNoticeDetected,
+        }.WithCopiedDiagnosticsFrom(result);
+    }
+
+    private static string DecodeRunText(PdfTextRun run, bool forceVisualRecovery)
+    {
+        if (run.Font is null) return string.Empty;
+        PdfFontInfo font = run.Font;
+        bool useVisual = font.Classification is not null && (font.Classification.HasRemappedCmap || forceVisualRecovery);
+
+        var sb = new StringBuilder();
+        foreach (uint code in DecodeCodes(run.RawBytes, font))
+        {
+            if (useVisual && font.TryResolveGlyphId(code, out ushort gid))
+            {
+                string ch = font.Classification!.GetResolvedText(gid);
+                if (!string.IsNullOrEmpty(ch))
+                {
+                    sb.Append(ch);
+                    continue;
+                }
+            }
+
+            if (font.ToUnicode.TryGetValue(code, out string? mapped))
+            {
+                sb.Append(mapped);
+            }
+            else if (font.SimpleEncodingMap.TryGetValue((byte)code, out char encChar))
+            {
+                sb.Append(encChar);
+            }
+            else if (code is >= 0x20 and <= 0xFF)
+            {
+                sb.Append((char)code);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static IEnumerable<uint> DecodeCodes(byte[] raw, PdfFontInfo font)
+    {
+        if (font.IsType0)
+        {
+            for (int i = 0; i + 1 < raw.Length; i += 2)
+            {
+                yield return (uint)((raw[i] << 8) | raw[i + 1]);
+            }
+        }
+        else
+        {
+            foreach (byte b in raw)
+            {
+                yield return b;
+            }
+        }
+    }
+
+    private static void EvaluateToUnicodeIntegrity(PdfFontInfo fontInfo, FontClassificationResult cls)
+    {
+        if (fontInfo.IsType0 && fontInfo.ToUnicode.Count == 0 && cls.Predictions.Count > 0)
+        {
+            cls.HasRemappedCmap = true;
+            return;
+        }
+
+        int checkedCount = 0;
+        int mismatchCount = 0;
+        foreach (var (code, tuText) in fontInfo.ToUnicode)
+        {
+            if (!fontInfo.TryResolveGlyphId(code, out ushort gid) ||
+                !cls.Predictions.TryGetValue(gid, out var pred) ||
+                pred.IsBlank ||
+                string.IsNullOrEmpty(pred.BestCharacter))
+            {
+                continue;
+            }
+
+            checkedCount++;
+            bool hasPua = tuText.EnumerateRunes().Any(static r => GlyphClassifier.IsPrivateUseCodePoint(r.Value));
+            if (hasPua || tuText.Length > 2 || !string.Equals(tuText, pred.BestCharacter, StringComparison.Ordinal))
+            {
+                mismatchCount++;
+            }
+        }
+
+        if (checkedCount > 0)
+        {
+            double ratio = (double)mismatchCount / checkedCount;
+            cls.MismatchRatio = Math.Max(cls.MismatchRatio, ratio);
+            if (ratio >= 0.25)
+            {
+                cls.HasRemappedCmap = true;
+            }
+        }
+    }
+
+    private static void CollectPages(
+        PdfDocumentParser doc,
+        PdfDict node,
+        PdfDict? inheritedResources,
+        List<(PdfDict page, PdfDict? inheritedResources)> output)
+    {
+        string? type = doc.ResolveName(node.GetOrDefault("Type"));
+        PdfDict? res = MergeResources(doc, inheritedResources, doc.ResolveDict(node.GetOrDefault("Resources")));
+
+        if (type == "Page" || (!node.Entries.ContainsKey("Kids") && node.Entries.ContainsKey("Contents")))
+        {
+            output.Add((node, res));
+            return;
+        }
+
+        if (doc.ResolveArray(node.GetOrDefault("Kids")) is PdfArray kids)
+        {
+            foreach (PdfObject kidRef in kids.Items)
+            {
+                if (doc.ResolveDict(kidRef) is PdfDict kidDict)
+                {
+                    CollectPages(doc, kidDict, res, output);
+                }
+            }
+        }
+    }
+
+    private static PdfDict? MergeResources(PdfDocumentParser doc, PdfDict? parent, PdfDict? child)
+    {
+        if (parent is null) return child;
+        if (child is null) return parent;
+
+        var merged = new Dictionary<string, PdfObject>(parent.Entries, StringComparer.Ordinal);
+        foreach (var (key, val) in child.Entries)
+        {
+            if (merged.TryGetValue(key, out var existing) &&
+                doc.ResolveDict(existing) is PdfDict parentSub &&
+                doc.ResolveDict(val) is PdfDict childSub)
+            {
+                var subMerged = new Dictionary<string, PdfObject>(parentSub.Entries, StringComparer.Ordinal);
+                foreach (var skv in childSub.Entries) subMerged[skv.Key] = skv.Value;
+                merged[key] = new PdfDict(subMerged);
+            }
+            else
+            {
+                merged[key] = val;
+            }
+        }
+        return new PdfDict(merged);
+    }
+
+    private static byte[] ReadPageContents(PdfDocumentParser doc, PdfDict pageDict)
+    {
+        PdfObject contents = pageDict.GetOrDefault("Contents") ?? PdfNull.Instance;
+        PdfObject resolved = doc.Resolve(contents);
+
+        if (resolved is PdfStream singleStream)
+        {
+            return doc.DecodeStream(singleStream);
+        }
+
+        if (resolved is PdfArray arr)
+        {
+            using var ms = new MemoryStream();
+            foreach (PdfObject item in arr.Items)
+            {
+                if (doc.ResolveStream(item) is PdfStream stm)
+                {
+                    byte[] chunk = doc.DecodeStream(stm);
+                    ms.Write(chunk);
+                    ms.WriteByte((byte)'\n');
+                }
+            }
+            return ms.ToArray();
+        }
+
+        return [];
+    }
+
+    private sealed class PageContentInterpreter(
+        PdfDocumentParser doc,
+        PdfDict? resources,
+        Dictionary<int, PdfFontInfo> fontCache,
+        List<PdfTextRun> runs)
+    {
+        private readonly Stack<GraphicsState> _stateStack = new();
+        private GraphicsState _state = new();
+        private bool _inText;
+        private double _tmX, _tmY, _lineStartX, _lineStartY;
+        private double _lastTextEndX, _lastTextY;
+        private bool _hasLastText;
+
+        public void Execute(byte[] contentBytes)
+        {
+            var tokens = PdfDocumentParser.TokenizeContentStream(contentBytes);
+            var operands = new List<PdfObject>(8);
+
+            foreach (PdfObject tok in tokens)
+            {
+                if (tok is not PdfOperator op)
+                {
+                    operands.Add(tok);
+                    continue;
+                }
+
+                HandleOperator(op.Op, operands);
+                operands.Clear();
+            }
+        }
+
+        private void HandleOperator(string op, List<PdfObject> args)
+        {
+            switch (op)
+            {
+                case "q":
+                    _stateStack.Push(_state with { });
+                    break;
+                case "Q":
+                    if (_stateStack.Count > 0) _state = _stateStack.Pop();
+                    break;
+                case "cm":
+                    if (args.Count >= 6 && args[0] is PdfNumber a && args[3] is PdfNumber d)
+                    {
+                        _state.CtmScale = Math.Max(Math.Abs(a.Value), Math.Abs(d.Value));
+                    }
+                    break;
+                case "BT":
+                    _inText = true;
+                    _tmX = _tmY = _lineStartX = _lineStartY = 0;
+                    _state.TextScale = 1.0;
+                    break;
+                case "ET":
+                    _inText = false;
+                    break;
+                case "Tf":
+                    if (args.Count >= 2 && args[0] is PdfName fontName && args[1] is PdfNumber sizeNum)
+                    {
+                        _state.FontSize = sizeNum.Value;
+                        _state.CurrentFont = ResolveResourceFont(fontName.Name);
+                    }
+                    break;
+                case "TL":
+                    if (args.Count >= 1 && args[0] is PdfNumber tl) _state.Leading = tl.Value;
+                    break;
+                case "Tr":
+                    if (args.Count >= 1 && args[0] is PdfNumber tr) _state.RenderMode = tr.AsInt;
+                    break;
+                case "g":
+                    if (args.Count >= 1 && args[0] is PdfNumber g)
+                    {
+                        _state.IsWhiteFill = g.Value >= 0.99;
+                    }
+                    break;
+                case "rg":
+                    if (args.Count >= 3 && args[0] is PdfNumber r && args[1] is PdfNumber gr && args[2] is PdfNumber b)
+                    {
+                        _state.IsWhiteFill = r.Value >= 0.99 && gr.Value >= 0.99 && b.Value >= 0.99;
+                    }
+                    break;
+                case "gs":
+                    if (args.Count >= 1 && args[0] is PdfName gsName)
+                    {
+                        ApplyExtGState(gsName.Name);
+                    }
+                    break;
+                case "Tm":
+                    if (args.Count >= 6 &&
+                        args[0] is PdfNumber ta && args[3] is PdfNumber td &&
+                        args[4] is PdfNumber tx && args[5] is PdfNumber ty)
+                    {
+                        _state.TextScale = Math.Max(Math.Abs(ta.Value), Math.Abs(td.Value));
+                        _tmX = _lineStartX = tx.Value;
+                        _tmY = _lineStartY = ty.Value;
+                        EmitLineBreakIfMoved();
+                    }
+                    break;
+                case "Td":
+                case "TD":
+                    if (args.Count >= 2 && args[0] is PdfNumber dx && args[1] is PdfNumber dy)
+                    {
+                        if (op == "TD") _state.Leading = -dy.Value;
+                        _lineStartX += dx.Value;
+                        _lineStartY += dy.Value;
+                        _tmX = _lineStartX;
+                        _tmY = _lineStartY;
+                        EmitLineBreakIfMoved();
+                    }
+                    break;
+                case "T*":
+                    _lineStartY -= _state.Leading;
+                    _tmX = _lineStartX;
+                    _tmY = _lineStartY;
+                    EmitLineBreakIfMoved();
+                    break;
+                case "Tj":
+                    if (_inText && args.Count >= 1 && args[0] is PdfBytes bytes)
+                    {
+                        EmitTextBytes(bytes.Bytes);
+                    }
+                    break;
+                case "'":
+                    _lineStartY -= _state.Leading;
+                    _tmX = _lineStartX;
+                    _tmY = _lineStartY;
+                    EmitLineBreakIfMoved();
+                    if (_inText && args.Count >= 1 && args[0] is PdfBytes sqBytes)
+                    {
+                        EmitTextBytes(sqBytes.Bytes);
+                    }
+                    break;
+                case "\"":
+                    if (_inText && args.Count >= 3 && args[2] is PdfBytes dqBytes)
+                    {
+                        _lineStartY -= _state.Leading;
+                        _tmX = _lineStartX;
+                        _tmY = _lineStartY;
+                        EmitLineBreakIfMoved();
+                        EmitTextBytes(dqBytes.Bytes);
+                    }
+                    break;
+                case "TJ":
+                    if (_inText && args.Count >= 1 && args[0] is PdfArray arr)
+                    {
+                        foreach (PdfObject item in arr.Items)
+                        {
+                            if (item is PdfBytes itemBytes)
+                            {
+                                EmitTextBytes(itemBytes.Bytes);
+                            }
+                            else if (item is PdfNumber kern && kern.Value < -180)
+                            {
+                                runs.Add(PdfTextRun.Space());
+                            }
+                        }
+                    }
+                    break;
+                case "Do":
+                    if (args.Count >= 1 && args[0] is PdfName xName)
+                    {
+                        ExecuteFormXObject(xName.Name);
+                    }
+                    break;
+            }
+        }
+
+        private void EmitLineBreakIfMoved()
+        {
+            if (!_hasLastText) return;
+            double dy = Math.Abs(_tmY - _lastTextY);
+            double fontH = Math.Max(4.0, Math.Abs(_state.FontSize * _state.TextScale));
+            if (dy > fontH * 0.45)
+            {
+                runs.Add(dy > fontH * 1.65 ? PdfTextRun.ParagraphBreak() : PdfTextRun.LineBreak());
+                _hasLastText = false;
+            }
+            else if (_tmX - _lastTextEndX > fontH * 0.25)
+            {
+                runs.Add(PdfTextRun.Space());
+            }
+        }
+
+        private void EmitTextBytes(byte[] bytes)
+        {
+            if (bytes.Length == 0) return;
+
+            double effSize = Math.Abs(_state.FontSize * _state.TextScale * _state.CtmScale);
+            bool isHidden = _state.RenderMode == 3 || effSize < 1.0 || _state.FillAlpha <= 0.01 || _state.IsWhiteFill;
+            SanitizationCategory category;
+            string reason;
+
+            if (_state.RenderMode == 3)
+            {
+                category = SanitizationCategory.InvisiblePdfText;
+                reason = "Invisible text rendering mode (Tr 3)";
+            }
+            else if (effSize < 1.0)
+            {
+                category = SanitizationCategory.MicroFontText;
+                reason = $"Sub-1pt font size ({effSize:0.##}pt)";
+            }
+            else if (_state.FillAlpha <= 0.01)
+            {
+                category = SanitizationCategory.TransparentText;
+                reason = "Zero fill opacity (ca 0)";
+            }
+            else if (_state.IsWhiteFill)
+            {
+                category = SanitizationCategory.SameColorText;
+                reason = "White-on-white fill color";
+            }
+            else
+            {
+                category = SanitizationCategory.InvisiblePdfText;
+                reason = string.Empty;
+            }
+
+            runs.Add(new PdfTextRun(_state.CurrentFont, bytes, isHidden, category, reason, IsBreak: false, string.Empty));
+            if (!isHidden)
+            {
+                _hasLastText = true;
+                _lastTextY = _tmY;
+                double charCount = _state.CurrentFont?.IsType0 == true ? bytes.Length / 2.0 : bytes.Length;
+                _lastTextEndX = _tmX + charCount * Math.Abs(_state.FontSize) * 0.5;
+                _tmX = _lastTextEndX;
+            }
+        }
+
+        private void ApplyExtGState(string gsName)
+        {
+            if (resources is null) return;
+            PdfDict? gsDict = doc.ResolveDict(resources.GetOrDefault("ExtGState"));
+            PdfDict? entry = gsDict is not null ? doc.ResolveDict(gsDict.GetOrDefault(gsName)) : null;
+            if (entry is null) return;
+            if (entry.GetOrDefault("ca") is PdfNumber ca)
+            {
+                _state.FillAlpha = ca.Value;
+            }
+        }
+
+        private void ExecuteFormXObject(string xName)
+        {
+            if (resources is null) return;
+            PdfDict? xDict = doc.ResolveDict(resources.GetOrDefault("XObject"));
+            if (xDict is null) return;
+            if (doc.ResolveStream(xDict.GetOrDefault(xName)) is not PdfStream formStream) return;
+            if (doc.ResolveName(formStream.Dict.GetOrDefault("Subtype")) != "Form") return;
+
+            PdfDict? formRes = MergeResources(doc, resources, doc.ResolveDict(formStream.Dict.GetOrDefault("Resources")));
+            byte[] formBytes = doc.DecodeStream(formStream);
+            var sub = new PageContentInterpreter(doc, formRes, fontCache, runs);
+            sub.Execute(formBytes);
+        }
+
+        private PdfFontInfo? ResolveResourceFont(string fontResourceName)
+        {
+            if (resources is null) return null;
+            PdfDict? fontTable = doc.ResolveDict(resources.GetOrDefault("Font"));
+            if (fontTable is null) return null;
+            if (!fontTable.TryGet(fontResourceName, out PdfObject fontRef)) return null;
+
+            int cacheKey = fontRef is PdfRef r ? r.ObjectNumber : fontResourceName.GetHashCode();
+            if (fontCache.TryGetValue(cacheKey, out PdfFontInfo? existing))
+            {
+                return existing;
+            }
+
+            PdfDict? fontDict = doc.ResolveDict(fontRef);
+            if (fontDict is null) return null;
+
+            PdfFontInfo info = BuildFontInfo(doc, cacheKey, fontDict);
+            fontCache[cacheKey] = info;
+            return info;
+        }
+    }
+
+    private static PdfFontInfo BuildFontInfo(PdfDocumentParser doc, int uniqueKey, PdfDict fontDict)
+    {
+        string subtype = doc.ResolveName(fontDict.GetOrDefault("Subtype")) ?? string.Empty;
+        string baseFont = doc.ResolveName(fontDict.GetOrDefault("BaseFont")) ?? $"Font_{uniqueKey}";
+        bool isType0 = subtype == "Type0";
+
+        var toUnicode = new Dictionary<uint, string>();
+        if (doc.ResolveStream(fontDict.GetOrDefault("ToUnicode")) is PdfStream tuStream)
+        {
+            toUnicode = PdfDocumentParser.ParseToUnicodeCMap(doc.DecodeStream(tuStream));
+        }
+
+        PdfDict? descriptorDict = null;
+        bool cidToGidIdentity = false;
+        byte[]? cidToGidBytes = null;
+
+        if (isType0)
+        {
+            if (doc.ResolveArray(fontDict.GetOrDefault("DescendantFonts")) is PdfArray descArr && descArr.Items.Count > 0)
+            {
+                PdfDict? descFont = doc.ResolveDict(descArr.Items[0]);
+                if (descFont is not null)
+                {
+                    descriptorDict = doc.ResolveDict(descFont.GetOrDefault("FontDescriptor"));
+                    PdfObject mapObj = doc.Resolve(descFont.GetOrDefault("CIDToGIDMap"));
+                    if (mapObj is PdfName mapName && mapName.Name == "Identity")
+                    {
+                        cidToGidIdentity = true;
+                    }
+                    else if (mapObj is PdfStream mapStream)
+                    {
+                        cidToGidBytes = doc.DecodeStream(mapStream);
+                    }
+                    else
+                    {
+                        cidToGidIdentity = true;
+                    }
+                }
+            }
+        }
+        else
+        {
+            descriptorDict = doc.ResolveDict(fontDict.GetOrDefault("FontDescriptor"));
+        }
+
+        byte[]? embeddedBytes = null;
+        if (descriptorDict is not null)
+        {
+            foreach (string key in new[] { "FontFile2", "FontFile3", "FontFile" })
+            {
+                if (doc.ResolveStream(descriptorDict.GetOrDefault(key)) is PdfStream fontStream)
+                {
+                    try
+                    {
+                        embeddedBytes = WoffDecoder.NormalizeToSfnt(doc.DecodeStream(fontStream));
+                        break;
+                    }
+                    catch
+                    {
+                        // Ignore unsupported font stream formats
+                    }
+                }
+            }
+        }
+
+        ParsedFont? parsed = null;
+        if (embeddedBytes is not null)
+        {
+            try
+            {
+                parsed = SfntFontParser.Parse(embeddedBytes);
+            }
+            catch
+            {
+                embeddedBytes = null;
+            }
+        }
+
+        var simpleEnc = BuildSimpleEncodingMap(doc, fontDict);
+
+        return new PdfFontInfo
+        {
+            UniqueKey = uniqueKey,
+            BaseFontName = baseFont,
+            IsType0 = isType0,
+            IsCidToGidIdentity = cidToGidIdentity,
+            CidToGidMapBytes = cidToGidBytes,
+            EmbeddedFontBytes = embeddedBytes,
+            ParsedFont = parsed,
+            ToUnicode = toUnicode,
+            SimpleEncodingMap = simpleEnc,
+        };
+    }
+
+    private static Dictionary<byte, char> BuildSimpleEncodingMap(PdfDocumentParser doc, PdfDict fontDict)
+    {
+        var map = new Dictionary<byte, char>();
+        for (int b = 0x20; b <= 0xFF; b++)
+        {
+            map[(byte)b] = (char)b;
+        }
+
+        PdfObject encObj = doc.Resolve(fontDict.GetOrDefault("Encoding"));
+        if (encObj is PdfDict encDict && doc.ResolveArray(encDict.GetOrDefault("Differences")) is PdfArray diffs)
+        {
+            int curCode = 0;
+            foreach (PdfObject item in diffs.Items)
+            {
+                if (item is PdfNumber num)
+                {
+                    curCode = num.AsInt;
+                }
+                else if (item is PdfName glyphName && curCode is >= 0 and <= 255)
+                {
+                    if (AdobeGlyphList.TryResolve(glyphName.Name, out string uni) && uni.Length > 0)
+                    {
+                        map[(byte)curCode] = uni[0];
+                    }
+                    curCode++;
+                }
+            }
+        }
+
+        return map;
+    }
+
+    private sealed class PdfFontInfo
+    {
+        public int UniqueKey { get; init; }
+        public string BaseFontName { get; init; } = string.Empty;
+        public bool IsType0 { get; init; }
+        public bool IsCidToGidIdentity { get; init; }
+        public byte[]? CidToGidMapBytes { get; init; }
+        public byte[]? EmbeddedFontBytes { get; init; }
+        public ParsedFont? ParsedFont { get; init; }
+        public Dictionary<uint, string> ToUnicode { get; init; } = [];
+        public Dictionary<byte, char> SimpleEncodingMap { get; init; } = [];
+        public FontClassificationResult? Classification { get; set; }
+
+        public bool TryResolveGlyphId(uint code, out ushort gid)
+        {
+            gid = 0;
+            if (IsType0)
+            {
+                if (CidToGidMapBytes is not null)
+                {
+                    int off = (int)code * 2;
+                    if (off + 2 <= CidToGidMapBytes.Length)
+                    {
+                        gid = BinaryPrimitives.ReadUInt16BigEndian(CidToGidMapBytes.AsSpan(off, 2));
+                        return gid != 0 || code == 0;
+                    }
+                }
+
+                if (IsCidToGidIdentity && code <= ushort.MaxValue)
+                {
+                    gid = (ushort)code;
+                    return true;
+                }
+            }
+
+            if (ParsedFont is not null)
+            {
+                if (ParsedFont.CodePointToGlyphId.TryGetValue((int)code, out gid))
+                {
+                    return true;
+                }
+
+                if (SimpleEncodingMap.TryGetValue((byte)code, out char ch) &&
+                    ParsedFont.CodePointToGlyphId.TryGetValue(ch, out gid))
+                {
+                    return true;
+                }
+
+                if (code <= 0xFF && ParsedFont.CodePointToGlyphId.TryGetValue(0xF000 + (int)code, out gid))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private sealed record PdfTextRun(
+        PdfFontInfo? Font,
+        byte[] RawBytes,
+        bool IsHidden,
+        SanitizationCategory HiddenCategory,
+        string HiddenReason,
+        bool IsBreak,
+        string LiteralBreak)
+    {
+        public static PdfTextRun Space() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, " ");
+        public static PdfTextRun LineBreak() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, "\n");
+        public static PdfTextRun ParagraphBreak() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, "\n\n");
+        public static PdfTextRun PageBreak() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, "\n\n");
+    }
+
+    private sealed record GraphicsState
+    {
+        public PdfFontInfo? CurrentFont { get; set; }
+        public double FontSize { get; set; } = 12.0;
+        public double TextScale { get; set; } = 1.0;
+        public double CtmScale { get; set; } = 1.0;
+        public double Leading { get; set; } = 14.0;
+        public int RenderMode { get; set; }
+        public double FillAlpha { get; set; } = 1.0;
+        public bool IsWhiteFill { get; set; }
+    }
+}

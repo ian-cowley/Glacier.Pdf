@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
+  DOTNET_NOLOGO: true
+
+jobs:
+  build-and-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore dependencies
+        shell: pwsh
+        run: dotnet restore Glacier.Pdf.slnx
+
+      - name: Build
+        shell: pwsh
+        run: dotnet build Glacier.Pdf.slnx --configuration Release --no-restore
+
+      - name: Run tests
+        shell: pwsh
+        run: dotnet test tests/Glacier.Pdf.Tests/Glacier.Pdf.Tests.csproj --configuration Release --no-build --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s
+
+      - name: Pack
+        shell: pwsh
+        run: dotnet pack src/Glacier.Pdf/Glacier.Pdf.csproj --configuration Release --no-build --output packages
