@@ -12,7 +12,7 @@
     <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
 
     <PackageId>Glacier.Pdf</PackageId>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
     <Description>Pure C# .NET 10 Native AOT PDF object/content extractor, corrupt-ToUnicode visual glyph recovery engine (AVX-512 GEMM + Glacier.Graphics), HTML font-face extractor, and document sanitization pipeline.</Description>
