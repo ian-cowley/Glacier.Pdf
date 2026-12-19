@@ -14,9 +14,6 @@ using Xunit;
 
 public class VisualGlyphRecoveryTests
 {
-    private const string CourierPath = @"C:\Windows\Fonts\cour.ttf";
-    private const string ConsolasPath = @"C:\Windows\Fonts\consola.ttf";
-
     private const string ScreenplaySample =
         "INT. MELBOURNE WRITERS' ROOM - DAY\n" +
         "RMIT University published typography benchmarks in December 2026 with 395 Courier-spaced glyphs. " +
@@ -25,9 +22,8 @@ public class VisualGlyphRecoveryTests
     [Fact]
     public void ExactReferenceFont_Recovers100Percent_IncludingSupportedUnicodeGlyphs()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
+        byte[] cour = File.ReadAllBytes(courPath);
         ParsedFont parsed = SfntFontParser.Parse(cour);
 
         var candidateText = new StringBuilder(
@@ -57,15 +53,15 @@ public class VisualGlyphRecoveryTests
     [Fact]
     public void HoldoutUnseenFont_CourierNewExcluded_StrippedPost_RecoversAccurately()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        var primary = TestFontResolver.FindPrimaryMonospace();
+        Assert.NotNull(primary);
+        byte[] cour = File.ReadAllBytes(primary.Value.Path);
         ReferenceFontBank holdoutBank = ReferenceFontBank.Create(new ReferenceBankOptions
         {
-            ExcludeFamilies = ["Courier New"],
+            ExcludeFamilies = [primary.Value.FamilyName],
         });
 
-        Assert.DoesNotContain(holdoutBank.LoadedFamilies, static f => f.Contains("Courier", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(holdoutBank.LoadedFamilies, f => f.Equals(primary.Value.FamilyName, StringComparison.OrdinalIgnoreCase));
 
         var (remappedTtf, _, remappedText) = TestDocumentFixtureBuilder.BuildRemappedFont(
             cour, ScreenplaySample, TestPostTableMode.Strip, seed: 2026);
@@ -83,12 +79,12 @@ public class VisualGlyphRecoveryTests
     [Fact]
     public void HoldoutUnseenFont_CourierNewExcluded_InconsistentPostNames_DetectedAndRejected()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        var primary = TestFontResolver.FindPrimaryMonospace();
+        Assert.NotNull(primary);
+        byte[] cour = File.ReadAllBytes(primary.Value.Path);
         ReferenceFontBank holdoutBank = ReferenceFontBank.Create(new ReferenceBankOptions
         {
-            ExcludeFamilies = ["Courier New"],
+            ExcludeFamilies = [primary.Value.FamilyName],
         });
 
         var (remappedTtf, _, remappedText) = TestDocumentFixtureBuilder.BuildRemappedFont(
@@ -110,15 +106,15 @@ public class VisualGlyphRecoveryTests
     [Fact]
     public void HoldoutUnseenFont_ConsolasExcluded_RecoversAccurately()
     {
-        if (!File.Exists(ConsolasPath)) return;
-
-        byte[] consola = File.ReadAllBytes(ConsolasPath);
+        var secondary = TestFontResolver.FindSecondaryMonospace();
+        Assert.NotNull(secondary);
+        byte[] consola = File.ReadAllBytes(secondary.Value.Path);
         ReferenceFontBank holdoutBank = ReferenceFontBank.Create(new ReferenceBankOptions
         {
-            ExcludeFamilies = ["Consolas"],
+            ExcludeFamilies = [secondary.Value.FamilyName],
         });
 
-        Assert.DoesNotContain(holdoutBank.LoadedFamilies, static f => f.Contains("Consolas", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(holdoutBank.LoadedFamilies, f => f.Equals(secondary.Value.FamilyName, StringComparison.OrdinalIgnoreCase));
 
         var (remappedTtf, _, remappedText) = TestDocumentFixtureBuilder.BuildRemappedFont(
             consola, ScreenplaySample, TestPostTableMode.Strip, seed: 555);
@@ -136,12 +132,12 @@ public class VisualGlyphRecoveryTests
     [Fact]
     public void GlyphSheetRenderer_ProducesValidGlacierDecodablePng()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        var primary = TestFontResolver.FindPrimaryMonospace();
+        Assert.NotNull(primary);
+        byte[] cour = File.ReadAllBytes(primary.Value.Path);
         ReferenceFontBank holdoutBank = ReferenceFontBank.Create(new ReferenceBankOptions
         {
-            ExcludeFamilies = ["Courier New"],
+            ExcludeFamilies = [primary.Value.FamilyName],
         });
 
         var (remappedTtf, _, _) = TestDocumentFixtureBuilder.BuildRemappedFont(

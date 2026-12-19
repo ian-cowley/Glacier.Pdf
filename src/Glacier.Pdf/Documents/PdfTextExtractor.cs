@@ -27,7 +27,22 @@ public static class PdfTextExtractor
     {
         ArgumentNullException.ThrowIfNull(pdfBytes);
         options ??= new DocumentExtractionOptions();
-        ReferenceFontBank bank = options.ResolveBank();
+        var (bank, ownsBank) = options.ResolveBank();
+        try
+        {
+            return ExtractBytesCore(pdfBytes, options, bank);
+        }
+        finally
+        {
+            if (ownsBank) bank.Dispose();
+        }
+    }
+
+    private static DocumentExtractionResult ExtractBytesCore(
+        byte[] pdfBytes,
+        DocumentExtractionOptions options,
+        ReferenceFontBank bank)
+    {
         PdfDocumentParser doc = PdfDocumentParser.Open(pdfBytes);
 
         var result = new DocumentExtractionResult
@@ -37,7 +52,9 @@ public static class PdfTextExtractor
         };
 
         PdfDict? catalog = doc.ResolveDict(doc.Trailer.GetOrDefault("Root"));
-        PdfDict? pagesRoot = catalog is not null ? doc.ResolveDict(catalog.GetOrDefault("Pages")) : null;
+        PdfObject? pagesObj = catalog?.GetOrDefault("Pages");
+        int? pagesRootObjId = pagesObj is PdfRef pagesRef ? pagesRef.ObjectNumber : null;
+        PdfDict? pagesRoot = catalog is not null ? doc.ResolveDict(pagesObj) : null;
         if (pagesRoot is null)
         {
             result.Warnings.Add("PDF catalog/Pages root could not be resolved.");
@@ -45,9 +62,11 @@ public static class PdfTextExtractor
         }
 
         var pageNodes = new List<(PdfDict pageDict, PdfDict? inheritedResources)>();
-        CollectPages(doc, pagesRoot, inheritedResources: null, pageNodes);
+        var visitedPageObjIds = new HashSet<int>();
+        var visitedPageDicts = new HashSet<PdfDict>(ReferenceEqualityComparer.Instance);
+        CollectPages(doc, pagesRoot, pagesRootObjId, inheritedResources: null, pageNodes, visitedPageObjIds, visitedPageDicts, depth: 0, result.Warnings);
 
-        var fontCache = new Dictionary<int, PdfFontInfo>();
+        var fontCache = new FontCache();
         var runs = new List<PdfTextRun>();
 
         for (int p = 0; p < pageNodes.Count; p++)
@@ -61,7 +80,7 @@ public static class PdfTextExtractor
             PdfDict? resources = MergeResources(doc, inheritedRes, doc.ResolveDict(pageDict.GetOrDefault("Resources")));
             byte[] contentBytes = ReadPageContents(doc, pageDict);
 
-            var interpreter = new PageContentInterpreter(doc, resources, fontCache, runs);
+            var interpreter = new PageContentInterpreter(doc, resources, fontCache, runs, result.Warnings);
             interpreter.Execute(contentBytes);
         }
 
@@ -307,9 +326,35 @@ public static class PdfTextExtractor
     private static void CollectPages(
         PdfDocumentParser doc,
         PdfDict node,
+        int? nodeObjId,
         PdfDict? inheritedResources,
-        List<(PdfDict page, PdfDict? inheritedResources)> output)
+        List<(PdfDict page, PdfDict? inheritedResources)> output,
+        HashSet<int> visitedPageObjIds,
+        HashSet<PdfDict> visitedPageDicts,
+        int depth,
+        List<string> warnings)
     {
+        if (depth > PdfLimits.MaxNestingDepth)
+        {
+            warnings.Add($"PDF /Pages tree exceeded maximum nesting depth ({PdfLimits.MaxNestingDepth}).");
+            return;
+        }
+        if (output.Count >= PdfLimits.MaxPages)
+        {
+            warnings.Add($"PDF exceeded maximum page limit ({PdfLimits.MaxPages}).");
+            return;
+        }
+        if (nodeObjId is int objId && !visitedPageObjIds.Add(objId))
+        {
+            warnings.Add($"Skipped cyclic or duplicate /Pages object {objId}.");
+            return;
+        }
+        if (!visitedPageDicts.Add(node))
+        {
+            warnings.Add("Skipped cyclic or duplicate /Pages dictionary node.");
+            return;
+        }
+
         string? type = doc.ResolveName(node.GetOrDefault("Type"));
         PdfDict? res = MergeResources(doc, inheritedResources, doc.ResolveDict(node.GetOrDefault("Resources")));
 
@@ -323,9 +368,15 @@ public static class PdfTextExtractor
         {
             foreach (PdfObject kidRef in kids.Items)
             {
+                if (output.Count >= PdfLimits.MaxPages)
+                {
+                    warnings.Add($"PDF exceeded maximum page limit ({PdfLimits.MaxPages}).");
+                    return;
+                }
+                int? kidObjId = kidRef is PdfRef kr ? kr.ObjectNumber : null;
                 if (doc.ResolveDict(kidRef) is PdfDict kidDict)
                 {
-                    CollectPages(doc, kidDict, res, output);
+                    CollectPages(doc, kidDict, kidObjId, res, output, visitedPageObjIds, visitedPageDicts, depth + 1, warnings);
                 }
             }
         }
@@ -383,14 +434,43 @@ public static class PdfTextExtractor
         return [];
     }
 
+    private sealed class FontCache
+    {
+        private readonly Dictionary<int, PdfFontInfo> _byObjNum = [];
+        private readonly Dictionary<PdfDict, PdfFontInfo> _byInlineDict = new(ReferenceEqualityComparer.Instance);
+        private int _nextInlineKey = -1;
+
+        public IEnumerable<PdfFontInfo> Values => _byObjNum.Values.Concat(_byInlineDict.Values);
+
+        public bool TryGetIndirect(int objNum, out PdfFontInfo? info) => _byObjNum.TryGetValue(objNum, out info);
+        public void SetIndirect(int objNum, PdfFontInfo info) => _byObjNum[objNum] = info;
+
+        public bool TryGetInline(PdfDict dict, out PdfFontInfo? info) => _byInlineDict.TryGetValue(dict, out info);
+        public int AllocateInlineKey() => _nextInlineKey--;
+        public void SetInline(PdfDict dict, PdfFontInfo info) => _byInlineDict[dict] = info;
+    }
+
+    private sealed class FormBudget
+    {
+        public int Invocations;
+        public bool LimitWarned;
+    }
+
     private sealed class PageContentInterpreter(
         PdfDocumentParser doc,
         PdfDict? resources,
-        Dictionary<int, PdfFontInfo> fontCache,
-        List<PdfTextRun> runs)
+        FontCache fontCache,
+        List<PdfTextRun> runs,
+        List<string> warnings,
+        HashSet<PdfStream>? activeForms = null,
+        FormBudget? formBudget = null,
+        int formDepth = 0,
+        GraphicsState? initialState = null)
     {
         private readonly Stack<GraphicsState> _stateStack = new();
-        private GraphicsState _state = new();
+        private readonly HashSet<PdfStream> _activeForms = activeForms ?? new HashSet<PdfStream>(ReferenceEqualityComparer.Instance);
+        private readonly FormBudget _formBudget = formBudget ?? new FormBudget();
+        private GraphicsState _state = initialState is not null ? initialState with { } : new();
         private bool _inText;
         private double _tmX, _tmY, _lineStartX, _lineStartY;
         private double _lastTextEndX, _lastTextY;
@@ -631,10 +711,38 @@ public static class PdfTextExtractor
             if (doc.ResolveStream(xDict.GetOrDefault(xName)) is not PdfStream formStream) return;
             if (doc.ResolveName(formStream.Dict.GetOrDefault("Subtype")) != "Form") return;
 
-            PdfDict? formRes = MergeResources(doc, resources, doc.ResolveDict(formStream.Dict.GetOrDefault("Resources")));
-            byte[] formBytes = doc.DecodeStream(formStream);
-            var sub = new PageContentInterpreter(doc, formRes, fontCache, runs);
-            sub.Execute(formBytes);
+            if (formDepth >= PdfLimits.MaxFormDepth)
+            {
+                warnings.Add($"Skipped /Form XObject '{xName}': exceeded maximum nesting depth ({PdfLimits.MaxFormDepth}).");
+                return;
+            }
+            if (_formBudget.Invocations >= PdfLimits.MaxFormInvocations)
+            {
+                if (!_formBudget.LimitWarned)
+                {
+                    _formBudget.LimitWarned = true;
+                    warnings.Add($"PDF page exceeded maximum /Form XObject invocations ({PdfLimits.MaxFormInvocations}).");
+                }
+                return;
+            }
+            if (!_activeForms.Add(formStream))
+            {
+                warnings.Add($"Skipped cyclic /Form XObject '{xName}'.");
+                return;
+            }
+
+            try
+            {
+                _formBudget.Invocations++;
+                PdfDict? formRes = MergeResources(doc, resources, doc.ResolveDict(formStream.Dict.GetOrDefault("Resources")));
+                byte[] formBytes = doc.DecodeStream(formStream);
+                var sub = new PageContentInterpreter(doc, formRes, fontCache, runs, warnings, _activeForms, _formBudget, formDepth + 1, _state);
+                sub.Execute(formBytes);
+            }
+            finally
+            {
+                _activeForms.Remove(formStream);
+            }
         }
 
         private PdfFontInfo? ResolveResourceFont(string fontResourceName)
@@ -644,18 +752,34 @@ public static class PdfTextExtractor
             if (fontTable is null) return null;
             if (!fontTable.TryGet(fontResourceName, out PdfObject fontRef)) return null;
 
-            int cacheKey = fontRef is PdfRef r ? r.ObjectNumber : fontResourceName.GetHashCode();
-            if (fontCache.TryGetValue(cacheKey, out PdfFontInfo? existing))
+            if (fontRef is PdfRef r)
             {
-                return existing;
+                if (fontCache.TryGetIndirect(r.ObjectNumber, out PdfFontInfo? existing))
+                {
+                    return existing;
+                }
+
+                PdfDict? fontDict = doc.ResolveDict(fontRef);
+                if (fontDict is null) return null;
+
+                PdfFontInfo info = BuildFontInfo(doc, r.ObjectNumber, fontDict);
+                fontCache.SetIndirect(r.ObjectNumber, info);
+                return info;
             }
+            else
+            {
+                PdfDict? fontDict = doc.ResolveDict(fontRef);
+                if (fontDict is null) return null;
 
-            PdfDict? fontDict = doc.ResolveDict(fontRef);
-            if (fontDict is null) return null;
+                if (fontCache.TryGetInline(fontDict, out PdfFontInfo? existing))
+                {
+                    return existing;
+                }
 
-            PdfFontInfo info = BuildFontInfo(doc, cacheKey, fontDict);
-            fontCache[cacheKey] = info;
-            return info;
+                PdfFontInfo info = BuildFontInfo(doc, fontCache.AllocateInlineKey(), fontDict);
+                fontCache.SetInline(fontDict, info);
+                return info;
+            }
         }
     }
 

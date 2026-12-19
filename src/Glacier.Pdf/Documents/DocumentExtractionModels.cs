@@ -28,20 +28,26 @@ public sealed class DocumentExtractionOptions
     /// </summary>
     public bool PreservePolicyNotices { get; init; } = true;
 
-    /// <summary>Base directory used to resolve relative font or stylesheet URIs in HTML documents.</summary>
+    /// <summary>Base directory used to resolve relative font or stylesheet URIs in HTML documents when <see cref="AllowLocalFileResolution"/> is enabled.</summary>
     public string? BaseDirectory { get; init; }
 
-    internal ReferenceFontBank ResolveBank()
+    /// <summary>
+    /// Enables resolving relative stylesheet and <c>@font-face</c> URIs inside <see cref="BaseDirectory"/>.
+    /// Defaults to <see langword="false"/> to prevent local file disclosure from untrusted HTML.
+    /// </summary>
+    public bool AllowLocalFileResolution { get; init; }
+
+    internal (ReferenceFontBank Bank, bool OwnsBank) ResolveBank()
     {
-        if (ReferenceBank is not null) return ReferenceBank;
+        if (ReferenceBank is not null) return (ReferenceBank, false);
         if (ReferenceFontBytes is { Length: > 0 })
         {
-            return ReferenceFontBank.Create(new ReferenceBankOptions
+            return (ReferenceFontBank.Create(new ReferenceBankOptions
             {
                 ExactReferenceFontBytes = ReferenceFontBytes,
-            });
+            }), true);
         }
-        return ReferenceFontBank.Default;
+        return (ReferenceFontBank.Default, false);
     }
 }
 

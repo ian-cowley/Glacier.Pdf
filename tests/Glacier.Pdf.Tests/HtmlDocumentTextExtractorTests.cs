@@ -9,16 +9,13 @@ using Xunit;
 
 public class HtmlDocumentTextExtractorTests
 {
-    private const string CourierPath = @"C:\Windows\Fonts\cour.ttf";
-
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void ExtractHtml_DefaultOptions_SanitizesHiddenElements_AndPreservesPolicyNotice(bool useWoff1)
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
+        byte[] cour = File.ReadAllBytes(courPath);
         string cleanText =
             "Melbourne writers published a short story in 2026.\n" +
             "Every line break and quote \"remains intact\" after decoding.";
@@ -55,9 +52,8 @@ public class HtmlDocumentTextExtractorTests
     [Fact]
     public void ExtractHtml_WhenPreservePolicyNoticesIsFalse_OmitsDetectedNotice()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
+        byte[] cour = File.ReadAllBytes(courPath);
         string cleanText = "Short article body sentence.\nSecond paragraph sentence.";
 
         string html = TestDocumentFixtureBuilder.BuildRemappedHtml(

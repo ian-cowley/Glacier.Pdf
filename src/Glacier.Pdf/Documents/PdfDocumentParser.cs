@@ -1,18 +1,42 @@
 namespace Glacier.Pdf.Documents;
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
 
+internal static class PdfLimits
+{
+    public const long MaxDecompressedBytes = 64L * 1024 * 1024;
+    public const long MaxExpansionRatio = 100L;
+    public const long MinExpansionAllowanceBytes = 1024L * 1024;
+    public const int MaxFilterChainDepth = 4;
+    public const int MaxNestingDepth = 64;
+    public const int MaxPages = 10_000;
+    public const int MaxFormDepth = 16;
+    public const int MaxFormInvocations = 1_000;
+    public const int MaxXRefHops = 64;
+    public const int MaxObjStmEntries = 100_000;
+    public const int MaxCMapEntries = 100_000;
+    public const int MaxPredictorColumns = 1_000_000;
+    public const int MaxPredictorColors = 16;
+    public const long MaxLocalFileBytes = 16L * 1024 * 1024;
+    public const long MaxCssBytes = 4L * 1024 * 1024;
+    public const int MaxBase64Chars = 24 * 1024 * 1024;
+    public const long MaxBase64DecodedBytes = 16L * 1024 * 1024;
+}
+
 internal abstract record PdfObject;
 internal sealed record PdfNull : PdfObject { public static readonly PdfNull Instance = new(); }
 internal sealed record PdfBool(bool Value) : PdfObject;
 internal sealed record PdfNumber(double Value) : PdfObject
 {
-    public int AsInt => (int)Math.Round(Value);
+    public int AsInt => double.IsFinite(Value)
+        ? (int)Math.Clamp(Math.Round(Value), int.MinValue, int.MaxValue)
+        : 0;
 }
 internal sealed record PdfName(string Name) : PdfObject;
 internal sealed record PdfBytes(byte[] Bytes, bool IsHex) : PdfObject;
@@ -35,6 +59,7 @@ internal sealed class PdfDocumentParser
     private readonly Dictionary<int, XRefEntry> _xref = [];
     private readonly Dictionary<int, PdfObject> _objectCache = [];
     private readonly Dictionary<int, Dictionary<int, PdfObject>> _objStmCache = [];
+    private long _totalDecompressedBytes;
 
     public PdfDict Trailer { get; private set; } = new([]);
 
@@ -92,6 +117,10 @@ internal sealed class PdfDocumentParser
         }
         else if (filterObj is PdfArray arr)
         {
+            if (arr.Items.Count > PdfLimits.MaxFilterChainDepth)
+            {
+                throw new InvalidDataException($"PDF filter chain length {arr.Items.Count} exceeds maximum of {PdfLimits.MaxFilterChainDepth}.");
+            }
             foreach (var item in arr.Items)
             {
                 if (Resolve(item) is PdfName fn) filters.Add(fn.Name);
@@ -105,22 +134,42 @@ internal sealed class PdfDocumentParser
         }
         else if (parmsObj is PdfArray pa)
         {
-            foreach (var item in pa.Items)
+            int parmsCount = Math.Min(pa.Items.Count, PdfLimits.MaxFilterChainDepth);
+            for (int p = 0; p < parmsCount; p++)
             {
-                parmsList.Add(ResolveDict(item));
+                parmsList.Add(ResolveDict(pa.Items[p]));
             }
         }
 
         for (int i = 0; i < filters.Count; i++)
         {
+            long remaining = PdfLimits.MaxDecompressedBytes - _totalDecompressedBytes;
+            if (remaining <= 0)
+            {
+                throw new InvalidDataException("PDF document exceeded cumulative decompressed byte limit.");
+            }
+
+            long ratioCap = data.Length == 0
+                ? PdfLimits.MinExpansionAllowanceBytes
+                : (data.Length > PdfLimits.MaxDecompressedBytes / PdfLimits.MaxExpansionRatio
+                    ? PdfLimits.MaxDecompressedBytes
+                    : Math.Max(PdfLimits.MinExpansionAllowanceBytes, (long)data.Length * PdfLimits.MaxExpansionRatio));
+            long stageMax = Math.Min(remaining, ratioCap);
+
             PdfDict? parms = i < parmsList.Count ? parmsList[i] : null;
             data = filters[i] switch
             {
-                "FlateDecode" or "Fl" => ApplyPredictor(DecompressFlate(data), parms),
-                "ASCIIHexDecode" or "AHx" => DecodeAsciiHex(data),
-                "ASCII85Decode" or "A85" => DecodeAscii85(data),
+                "FlateDecode" or "Fl" => ApplyPredictor(DecompressFlate(data, stageMax), parms, stageMax),
+                "ASCIIHexDecode" or "AHx" => DecodeAsciiHex(data, remaining),
+                "ASCII85Decode" or "A85" => DecodeAscii85(data, remaining),
                 _ => data,
             };
+
+            _totalDecompressedBytes = checked(_totalDecompressedBytes + data.Length);
+            if (_totalDecompressedBytes > PdfLimits.MaxDecompressedBytes)
+            {
+                throw new InvalidDataException("PDF document exceeded cumulative decompressed byte limit.");
+            }
         }
 
         return data;
@@ -132,10 +181,11 @@ internal sealed class PdfDocumentParser
         if (startXref >= 0 && startXref < _pdf.Length)
         {
             var visitedOffsets = new HashSet<int>();
+            int hops = 0;
             int offset = startXref;
-            while (offset >= 0 && offset < _pdf.Length && visitedOffsets.Add(offset))
+            while (offset >= 0 && offset < _pdf.Length && hops < PdfLimits.MaxXRefHops && visitedOffsets.Add(offset))
             {
-                offset = ParseXRefAt(offset);
+                offset = ParseXRefAt(offset, visitedOffsets, ref hops);
             }
         }
 
@@ -158,8 +208,9 @@ internal sealed class PdfDocumentParser
         return int.TryParse(numStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int offset) ? offset : -1;
     }
 
-    private int ParseXRefAt(int offset)
+    private int ParseXRefAt(int offset, HashSet<int> visitedOffsets, ref int hops)
     {
+        if (hops++ >= PdfLimits.MaxXRefHops || offset < 0 || offset >= _pdf.Length) return -1;
         int pos = offset;
         SkipWhitespace(ref pos);
         if (pos + 4 <= _pdf.Length && MatchAscii(pos, "xref"))
@@ -177,7 +228,11 @@ internal sealed class PdfDocumentParser
                         MergeTrailer(trailerDict);
                         if (trailerDict.TryGet("XRefStm", out var stmObj) && stmObj is PdfNumber stmNum)
                         {
-                            ParseXRefAt(stmNum.AsInt);
+                            int stmOff = stmNum.AsInt;
+                            if (stmOff >= 0 && stmOff < _pdf.Length && visitedOffsets.Add(stmOff))
+                            {
+                                ParseXRefAt(stmOff, visitedOffsets, ref hops);
+                            }
                         }
                         return trailerDict.TryGet("Prev", out var prevObj) && prevObj is PdfNumber prevNum
                             ? prevNum.AsInt
@@ -188,13 +243,15 @@ internal sealed class PdfDocumentParser
 
                 string startTok = ReadTokenString(ref pos);
                 string countTok = ReadTokenString(ref pos);
-                if (!int.TryParse(startTok, out int startObj) || !int.TryParse(countTok, out int count))
+                if (!int.TryParse(startTok, NumberStyles.Integer, CultureInfo.InvariantCulture, out int startObj) ||
+                    !int.TryParse(countTok, NumberStyles.Integer, CultureInfo.InvariantCulture, out int count) ||
+                    count < 0)
                 {
                     break;
                 }
 
                 SkipWhitespace(ref pos);
-                for (int i = 0; i < count && pos + 18 <= _pdf.Length; i++)
+                for (int i = 0; i < count && pos <= _pdf.Length - 18; i++)
                 {
                     int lineStart = pos;
                     while (pos < _pdf.Length && _pdf[pos] is not ((byte)'\r' or (byte)'\n')) pos++;
@@ -202,7 +259,8 @@ internal sealed class PdfDocumentParser
                     while (pos < _pdf.Length && _pdf[pos] is (byte)'\r' or (byte)'\n') pos++;
 
                     string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length >= 3 && parts[2] == "n" && int.TryParse(parts[0], out int objOff))
+                    if (parts.Length >= 3 && parts[2] == "n" &&
+                        int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int objOff))
                     {
                         _xref.TryAdd(startObj + i, new XRefEntry(false, objOff, 0));
                     }
@@ -240,9 +298,17 @@ internal sealed class PdfDocumentParser
             return;
         }
 
-        int w0 = ((PdfNumber)wArr.Items[0]).AsInt;
-        int w1 = ((PdfNumber)wArr.Items[1]).AsInt;
-        int w2 = ((PdfNumber)wArr.Items[2]).AsInt;
+        if (wArr.Items[0] is not PdfNumber w0Num ||
+            wArr.Items[1] is not PdfNumber w1Num ||
+            wArr.Items[2] is not PdfNumber w2Num)
+        {
+            return;
+        }
+
+        int w0 = w0Num.AsInt;
+        int w1 = w1Num.AsInt;
+        int w2 = w2Num.AsInt;
+        if (w0 is < 0 or > 8 || w1 is < 0 or > 8 || w2 is < 0 or > 8) return;
         int stride = w0 + w1 + w2;
         if (stride <= 0) return;
 
@@ -252,10 +318,13 @@ internal sealed class PdfDocumentParser
         {
             for (int i = 0; i + 1 < idxArr.Items.Count; i += 2)
             {
-                ranges.Add((((PdfNumber)idxArr.Items[i]).AsInt, ((PdfNumber)idxArr.Items[i + 1]).AsInt));
+                if (idxArr.Items[i] is PdfNumber startNum && idxArr.Items[i + 1] is PdfNumber countNum && countNum.AsInt > 0)
+                {
+                    ranges.Add((startNum.AsInt, countNum.AsInt));
+                }
             }
         }
-        else
+        else if (size > 0)
         {
             ranges.Add((0, size));
         }
@@ -263,17 +332,17 @@ internal sealed class PdfDocumentParser
         int pos = 0;
         foreach (var (start, count) in ranges)
         {
-            for (int i = 0; i < count && pos + stride <= data.Length; i++)
+            for (int i = 0; i < count && pos <= data.Length - stride; i++)
             {
                 int type = w0 == 0 ? 1 : (int)ReadBigEndianInt(data, pos, w0);
                 long field1 = ReadBigEndianInt(data, pos + w0, w1);
                 pos += stride;
 
-                if (type == 1)
+                if (type == 1 && field1 is >= 0 and <= int.MaxValue)
                 {
                     _xref.TryAdd(start + i, new XRefEntry(false, (int)field1, 0));
                 }
-                else if (type == 2)
+                else if (type == 2 && field1 is >= 0 and <= int.MaxValue)
                 {
                     _xref.TryAdd(start + i, new XRefEntry(true, 0, (int)field1));
                 }
@@ -293,24 +362,37 @@ internal sealed class PdfDocumentParser
                 byte[] decoded = DecodeStream(stm);
                 int n = stm.Dict.TryGet("N", out var nObj) && nObj is PdfNumber nNum ? nNum.AsInt : 0;
                 int first = stm.Dict.TryGet("First", out var fObj) && fObj is PdfNumber fNum ? fNum.AsInt : 0;
+                if (n < 0 || n > PdfLimits.MaxObjStmEntries)
+                {
+                    throw new InvalidDataException($"PDF object stream /N value {n} is outside valid bounds.");
+                }
+                if (first < 0 || first > decoded.Length)
+                {
+                    return PdfNull.Instance;
+                }
 
                 var headerReader = new PdfBufferParser(decoded);
-                var offsets = new List<(int objNum, int relOffset)>(n);
+                var offsets = new List<(int objNum, int relOffset)>(Math.Min(n, Math.Max(0, decoded.Length / 4)));
                 int pos = 0;
-                for (int i = 0; i < n; i++)
+                for (int i = 0; i < n && pos < decoded.Length; i++)
                 {
                     if (headerReader.ReadObject(ref pos) is PdfNumber on &&
                         headerReader.ReadObject(ref pos) is PdfNumber ro)
                     {
                         offsets.Add((on.AsInt, ro.AsInt));
                     }
+                    else
+                    {
+                        break;
+                    }
                 }
 
                 foreach (var (objNum, relOffset) in offsets)
                 {
-                    int abs = first + relOffset;
-                    if (abs >= 0 && abs < decoded.Length)
+                    long absL = (long)first + relOffset;
+                    if (absL >= 0 && absL < decoded.Length)
                     {
+                        int abs = (int)absL;
                         map[objNum] = headerReader.ReadObject(ref abs);
                     }
                 }
@@ -367,7 +449,7 @@ internal sealed class PdfDocumentParser
         if (value is PdfDict dict)
         {
             parser.SkipWhitespaceAndComments(ref pos);
-            if (pos + 6 <= _pdf.Length && Encoding.ASCII.GetString(_pdf, pos, 6) == "stream")
+            if (pos <= _pdf.Length - 6 && _pdf.AsSpan(pos, 6).SequenceEqual("stream"u8))
             {
                 pos += 6;
                 if (pos < _pdf.Length && _pdf[pos] == '\r') pos++;
@@ -389,7 +471,7 @@ internal sealed class PdfDocumentParser
                             _ = lenParser.ReadObject(ref lp);
                             _ = lenParser.ReadObject(ref lp);
                             lenParser.SkipWhitespaceAndComments(ref lp);
-                            if (lp + 3 <= _pdf.Length && _pdf[lp] == 'o') lp += 3;
+                            if (MatchAscii(lp, "obj")) lp += 3;
                             if (lenParser.ReadObject(ref lp) is PdfNumber resolvedLen)
                             {
                                 streamLen = resolvedLen.AsInt;
@@ -398,7 +480,7 @@ internal sealed class PdfDocumentParser
                     }
                 }
 
-                if (streamLen < 0 || pos + streamLen > _pdf.Length)
+                if (streamLen < 0 || streamLen > _pdf.Length - pos)
                 {
                     int endIdx = FindBytes(_pdf, pos, "endstream"u8);
                     streamLen = endIdx >= pos ? endIdx - pos : Math.Max(0, _pdf.Length - pos);
@@ -443,6 +525,8 @@ internal sealed class PdfDocumentParser
 
     private static long ReadBigEndianInt(byte[] data, int offset, int width)
     {
+        if (width <= 0) return 0;
+        if (width > 8 || offset < 0 || width > data.Length - offset) return 0;
         long val = 0;
         for (int i = 0; i < width; i++)
         {
@@ -457,35 +541,82 @@ internal sealed class PdfDocumentParser
         return idx >= 0 ? start + idx : -1;
     }
 
-    private static byte[] DecompressFlate(byte[] data)
+    private static byte[] DecompressFlate(byte[] data, long maxBytes)
     {
         if (data.Length == 0) return [];
+        if (maxBytes <= 0)
+        {
+            throw new InvalidDataException("PDF FlateDecode stream exceeded maximum allowed decompressed size.");
+        }
+
+        if (TryDecompressStream(data, useZlib: true, maxBytes, out byte[] zlibResult, out bool zlibLimitHit))
+        {
+            return zlibResult;
+        }
+        if (zlibLimitHit)
+        {
+            throw new InvalidDataException("PDF FlateDecode stream exceeded maximum allowed decompressed size or expansion ratio.");
+        }
+
+        if (TryDecompressStream(data, useZlib: false, maxBytes, out byte[] rawResult, out bool rawLimitHit))
+        {
+            return rawResult;
+        }
+        if (rawLimitHit)
+        {
+            throw new InvalidDataException("PDF FlateDecode stream exceeded maximum allowed decompressed size or expansion ratio.");
+        }
+
+        return data;
+    }
+
+    private static bool TryDecompressStream(byte[] data, bool useZlib, long maxBytes, out byte[] result, out bool limitExceeded)
+    {
+        result = [];
+        limitExceeded = false;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(65_536);
         try
         {
-            using var src = new MemoryStream(data);
-            using var zlib = new ZLibStream(src, CompressionMode.Decompress);
+            using var src = new MemoryStream(data, writable: false);
+            using Stream inflater = useZlib
+                ? new ZLibStream(src, CompressionMode.Decompress)
+                : new DeflateStream(src, CompressionMode.Decompress);
             using var dst = new MemoryStream();
-            zlib.CopyTo(dst);
-            return dst.ToArray();
+
+            long total = 0;
+            while (true)
+            {
+                int read = inflater.Read(buffer, 0, buffer.Length);
+                if (read == 0) break;
+
+                total += read;
+                if (total > maxBytes)
+                {
+                    limitExceeded = true;
+                    return false;
+                }
+
+                dst.Write(buffer, 0, read);
+            }
+
+            result = dst.ToArray();
+            return true;
         }
-        catch
+        catch (InvalidDataException) when (!limitExceeded)
         {
-            try
-            {
-                using var src = new MemoryStream(data);
-                using var deflate = new DeflateStream(src, CompressionMode.Decompress);
-                using var dst = new MemoryStream();
-                deflate.CopyTo(dst);
-                return dst.ToArray();
-            }
-            catch
-            {
-                return data;
-            }
+            return false;
+        }
+        catch (IOException) when (!limitExceeded)
+        {
+            return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
-    private static byte[] ApplyPredictor(byte[] data, PdfDict? parms)
+    private static byte[] ApplyPredictor(byte[] data, PdfDict? parms, long maxOutputBytes)
     {
         if (parms is null) return data;
         int predictor = parms.TryGet("Predictor", out var pObj) && pObj is PdfNumber pn ? pn.AsInt : 1;
@@ -494,14 +625,101 @@ internal sealed class PdfDocumentParser
         int columns = parms.TryGet("Columns", out var cObj) && cObj is PdfNumber cn ? cn.AsInt : 1;
         int colors = parms.TryGet("Colors", out var clObj) && clObj is PdfNumber cln ? cln.AsInt : 1;
         int bpc = parms.TryGet("BitsPerComponent", out var bObj) && bObj is PdfNumber bn ? bn.AsInt : 8;
-        int bytesPerPixel = Math.Max(1, (colors * bpc + 7) / 8);
-        int rowBytes = Math.Max(1, (columns * colors * bpc + 7) / 8);
 
-        if (predictor >= 10)
+        if (columns < 1 || columns > PdfLimits.MaxPredictorColumns)
         {
-            int stride = rowBytes + 1;
-            int rows = data.Length / stride;
-            byte[] output = new byte[rows * rowBytes];
+            throw new InvalidDataException($"PDF predictor /Columns value {columns} is outside valid bounds [1..{PdfLimits.MaxPredictorColumns}].");
+        }
+        if (colors < 1 || colors > PdfLimits.MaxPredictorColors)
+        {
+            throw new InvalidDataException($"PDF predictor /Colors value {colors} is outside valid bounds [1..{PdfLimits.MaxPredictorColors}].");
+        }
+        if (bpc is not (1 or 2 or 4 or 8 or 16))
+        {
+            throw new InvalidDataException($"PDF predictor /BitsPerComponent value {bpc} is invalid.");
+        }
+
+        long maxCap = Math.Min(maxOutputBytes, Math.Min(PdfLimits.MaxDecompressedBytes, int.MaxValue));
+        long bitsPerPixel;
+        long bytesPerPixelL;
+        long rowBits;
+        long rowBytesL;
+        try
+        {
+            bitsPerPixel = checked((long)colors * bpc);
+            bytesPerPixelL = Math.Max(1L, (bitsPerPixel + 7L) / 8L);
+            rowBits = checked((long)columns * bitsPerPixel);
+            rowBytesL = Math.Max(1L, (rowBits + 7L) / 8L);
+        }
+        catch (OverflowException ex)
+        {
+            throw new InvalidDataException("PDF predictor dimensions overflowed.", ex);
+        }
+
+        if (rowBytesL > maxCap)
+        {
+            throw new InvalidDataException($"PDF predictor row size {rowBytesL} exceeds maximum allowed output of {maxCap} bytes.");
+        }
+
+        int bytesPerPixel = (int)bytesPerPixelL;
+        int rowBytes = (int)rowBytesL;
+
+        if (predictor == 2)
+        {
+            if (bpc != 8)
+            {
+                throw new InvalidDataException($"Unsupported TIFF Predictor 2 BitsPerComponent: {bpc}.");
+            }
+
+            long rowsL = data.Length / rowBytesL;
+            long outLenL;
+            try
+            {
+                outLenL = checked(rowsL * rowBytesL);
+            }
+            catch (OverflowException ex)
+            {
+                throw new InvalidDataException("PDF TIFF predictor output size overflowed.", ex);
+            }
+            if (outLenL > maxCap)
+            {
+                throw new InvalidDataException("PDF TIFF predictor output exceeds maximum allowed size.");
+            }
+
+            byte[] output = new byte[(int)outLenL];
+            Buffer.BlockCopy(data, 0, output, 0, (int)outLenL);
+            for (long r = 0; r < rowsL; r++)
+            {
+                int rowOff = (int)(r * rowBytes);
+                for (int x = bytesPerPixel; x < rowBytes; x++)
+                {
+                    output[rowOff + x] = unchecked((byte)(output[rowOff + x] + output[rowOff + x - bytesPerPixel]));
+                }
+            }
+            return output;
+        }
+
+        if (predictor is >= 10 and <= 15)
+        {
+            long strideL = checked(rowBytesL + 1L);
+            long rowsL = data.Length / strideL;
+            long outLenL;
+            try
+            {
+                outLenL = checked(rowsL * rowBytesL);
+            }
+            catch (OverflowException ex)
+            {
+                throw new InvalidDataException("PDF PNG predictor output size overflowed.", ex);
+            }
+            if (outLenL > maxCap)
+            {
+                throw new InvalidDataException("PDF PNG predictor output exceeds maximum allowed size.");
+            }
+
+            int stride = (int)strideL;
+            int rows = (int)rowsL;
+            byte[] output = new byte[(int)outLenL];
             byte[] prevRow = new byte[rowBytes];
 
             for (int r = 0; r < rows; r++)
@@ -534,7 +752,7 @@ internal sealed class PdfDocumentParser
             return output;
         }
 
-        return data;
+        throw new InvalidDataException($"Unsupported PDF predictor value: {predictor}.");
 
         static int Paeth(int a, int b, int c)
         {
@@ -546,7 +764,7 @@ internal sealed class PdfDocumentParser
         }
     }
 
-    private static byte[] DecodeAsciiHex(byte[] data)
+    private static byte[] DecodeAsciiHex(byte[] data, long maxBytes)
     {
         using var ms = new MemoryStream();
         int hi = -1;
@@ -562,16 +780,31 @@ internal sealed class PdfDocumentParser
             };
             if (val < 0) continue;
             if (hi < 0) hi = val;
-            else { ms.WriteByte((byte)((hi << 4) | val)); hi = -1; }
+            else
+            {
+                if (ms.Length >= maxBytes)
+                {
+                    throw new InvalidDataException("PDF ASCIIHexDecode stream exceeded maximum allowed size.");
+                }
+                ms.WriteByte((byte)((hi << 4) | val));
+                hi = -1;
+            }
         }
-        if (hi >= 0) ms.WriteByte((byte)(hi << 4));
+        if (hi >= 0)
+        {
+            if (ms.Length >= maxBytes)
+            {
+                throw new InvalidDataException("PDF ASCIIHexDecode stream exceeded maximum allowed size.");
+            }
+            ms.WriteByte((byte)(hi << 4));
+        }
         return ms.ToArray();
     }
 
-    private static byte[] DecodeAscii85(byte[] data)
+    private static byte[] DecodeAscii85(byte[] data, long maxBytes)
     {
         using var ms = new MemoryStream();
-        uint tuple = 0;
+        ulong tuple = 0;
         int count = 0;
         for (int i = 0; i < data.Length; i++)
         {
@@ -580,14 +813,26 @@ internal sealed class PdfDocumentParser
             if (PdfBufferParser.IsWhitespace(b)) continue;
             if (b == 'z' && count == 0)
             {
+                if (ms.Length + 4 > maxBytes)
+                {
+                    throw new InvalidDataException("PDF ASCII85Decode stream exceeded maximum allowed size.");
+                }
                 ms.Write([0, 0, 0, 0]);
                 continue;
             }
             if (b < '!' || b > 'u') continue;
-            tuple = tuple * 85 + (uint)(b - '!');
+            tuple = tuple * 85UL + (ulong)(b - '!');
+            if (tuple > uint.MaxValue)
+            {
+                throw new InvalidDataException("PDF ASCII85Decode tuple overflow.");
+            }
             count++;
             if (count == 5)
             {
+                if (ms.Length + 4 > maxBytes)
+                {
+                    throw new InvalidDataException("PDF ASCII85Decode stream exceeded maximum allowed size.");
+                }
                 ms.WriteByte((byte)(tuple >> 24));
                 ms.WriteByte((byte)(tuple >> 16));
                 ms.WriteByte((byte)(tuple >> 8));
@@ -598,7 +843,15 @@ internal sealed class PdfDocumentParser
         }
         if (count > 1)
         {
-            for (int i = count; i < 5; i++) tuple = tuple * 85 + 84;
+            for (int i = count; i < 5; i++) tuple = tuple * 85UL + 84UL;
+            if (tuple > uint.MaxValue)
+            {
+                throw new InvalidDataException("PDF ASCII85Decode trailing tuple overflow.");
+            }
+            if (ms.Length + (count - 1) > maxBytes)
+            {
+                throw new InvalidDataException("PDF ASCII85Decode stream exceeded maximum allowed size.");
+            }
             for (int i = 0; i < count - 1; i++)
             {
                 ms.WriteByte((byte)(tuple >> (24 - i * 8)));
@@ -635,7 +888,7 @@ internal sealed class PdfDocumentParser
             {
                 int count = countNum.AsInt;
                 int cursor = i + 1;
-                for (int k = 0; k < count && cursor + 1 < tokens.Count; k++, cursor += 2)
+                for (int k = 0; k < count && cursor + 1 < tokens.Count && map.Count < PdfLimits.MaxCMapEntries; k++, cursor += 2)
                 {
                     if (tokens[cursor] is PdfBytes src && tokens[cursor + 1] is PdfBytes dst)
                     {
@@ -649,7 +902,7 @@ internal sealed class PdfDocumentParser
             {
                 int count = rCountNum.AsInt;
                 int cursor = i + 1;
-                for (int k = 0; k < count && cursor + 2 < tokens.Count; k++, cursor += 3)
+                for (int k = 0; k < count && cursor + 2 < tokens.Count && map.Count < PdfLimits.MaxCMapEntries; k++, cursor += 3)
                 {
                     if (tokens[cursor] is not PdfBytes lo || tokens[cursor + 1] is not PdfBytes hi) continue;
                     uint startCode = BytesToUInt(lo.Bytes);
@@ -659,16 +912,16 @@ internal sealed class PdfDocumentParser
                     if (tokens[cursor + 2] is PdfBytes baseDst)
                     {
                         byte[] buf = (byte[])baseDst.Bytes.Clone();
-                        for (uint c = startCode; c <= endCode; c++)
+                        for (uint c = startCode; c <= endCode && map.Count < PdfLimits.MaxCMapEntries; c++)
                         {
                             map[c] = DecodeCMapUtf16(buf);
-                            if (buf.Length > 0) buf[^1]++;
+                            IncrementBigEndian(buf);
                         }
                     }
                     else if (tokens[cursor + 2] is PdfArray arr)
                     {
                         int idx = 0;
-                        for (uint c = startCode; c <= endCode && idx < arr.Items.Count; c++, idx++)
+                        for (uint c = startCode; c <= endCode && idx < arr.Items.Count && map.Count < PdfLimits.MaxCMapEntries; c++, idx++)
                         {
                             if (arr.Items[idx] is PdfBytes itemBytes)
                             {
@@ -682,6 +935,19 @@ internal sealed class PdfDocumentParser
         }
 
         return map;
+    }
+
+    private static void IncrementBigEndian(byte[] buf)
+    {
+        for (int i = buf.Length - 1; i >= 0; i--)
+        {
+            if (buf[i] < 0xFF)
+            {
+                buf[i]++;
+                return;
+            }
+            buf[i] = 0;
+        }
     }
 
     private static uint BytesToUInt(byte[] bytes)
@@ -726,8 +992,13 @@ internal sealed class PdfBufferParser(byte[] buf)
         }
     }
 
-    public PdfObject ReadObject(ref int pos, bool allowOperator = false)
+    public PdfObject ReadObject(ref int pos, bool allowOperator = false, int depth = 0)
     {
+        if (depth > PdfLimits.MaxNestingDepth)
+        {
+            throw new InvalidDataException($"PDF object nesting depth exceeded maximum of {PdfLimits.MaxNestingDepth}.");
+        }
+
         SkipWhitespaceAndComments(ref pos);
         if (pos >= buf.Length) return PdfNull.Instance;
 
@@ -736,13 +1007,13 @@ internal sealed class PdfBufferParser(byte[] buf)
         {
             if (pos + 1 < buf.Length && buf[pos + 1] == '<')
             {
-                return ReadDict(ref pos);
+                return ReadDict(ref pos, depth + 1);
             }
             return ReadHexString(ref pos);
         }
 
         if (b == '(') return ReadLiteralString(ref pos);
-        if (b == '[') return ReadArray(ref pos);
+        if (b == '[') return ReadArray(ref pos, depth + 1);
         if (b == '/') return ReadName(ref pos);
 
         string token = ReadBareToken(ref pos);
@@ -774,8 +1045,13 @@ internal sealed class PdfBufferParser(byte[] buf)
         return allowOperator ? new PdfOperator(token) : new PdfName(token);
     }
 
-    private PdfDict ReadDict(ref int pos)
+    private PdfDict ReadDict(ref int pos, int depth)
     {
+        if (depth > PdfLimits.MaxNestingDepth)
+        {
+            throw new InvalidDataException($"PDF dictionary nesting depth exceeded maximum of {PdfLimits.MaxNestingDepth}.");
+        }
+
         pos += 2;
         var dict = new Dictionary<string, PdfObject>(StringComparer.Ordinal);
         while (pos < buf.Length)
@@ -788,19 +1064,24 @@ internal sealed class PdfBufferParser(byte[] buf)
             }
 
             if (pos >= buf.Length) break;
-            PdfObject keyObj = ReadObject(ref pos);
+            PdfObject keyObj = ReadObject(ref pos, depth: depth);
             if (keyObj is not PdfName keyName)
             {
                 break;
             }
-            PdfObject valObj = ReadObject(ref pos);
+            PdfObject valObj = ReadObject(ref pos, depth: depth);
             dict[keyName.Name] = valObj;
         }
         return new PdfDict(dict);
     }
 
-    private PdfArray ReadArray(ref int pos)
+    private PdfArray ReadArray(ref int pos, int depth)
     {
+        if (depth > PdfLimits.MaxNestingDepth)
+        {
+            throw new InvalidDataException($"PDF array nesting depth exceeded maximum of {PdfLimits.MaxNestingDepth}.");
+        }
+
         pos++;
         var items = new List<PdfObject>();
         while (pos < buf.Length)
@@ -812,7 +1093,7 @@ internal sealed class PdfBufferParser(byte[] buf)
                 break;
             }
             int before = pos;
-            items.Add(ReadObject(ref pos));
+            items.Add(ReadObject(ref pos, depth: depth));
             if (pos == before) break;
         }
         return new PdfArray(items);

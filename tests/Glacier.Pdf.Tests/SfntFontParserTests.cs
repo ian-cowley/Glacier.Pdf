@@ -9,14 +9,11 @@ using Xunit;
 
 public class SfntFontParserTests
 {
-    private const string CourierPath = @"C:\Windows\Fonts\cour.ttf";
-
     [Fact]
     public void Parse_SystemFont_ReadsCmapPostAndMetrics()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] ttf = File.ReadAllBytes(CourierPath);
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
+        byte[] ttf = File.ReadAllBytes(courPath);
         ParsedFont parsed = SfntFontParser.Parse(ttf);
 
         Assert.False(string.IsNullOrWhiteSpace(parsed.FamilyName));
@@ -35,9 +32,8 @@ public class SfntFontParserTests
     [Fact]
     public void RemappedFont_LoadsInGlacierTrueTypeFont()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] ttf = File.ReadAllBytes(CourierPath);
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
+        byte[] ttf = File.ReadAllBytes(courPath);
         ParsedFont orig = SfntFontParser.Parse(ttf);
         var map = TestFontFixtureGenerator.CreateDeterministicRemap(orig, "Hello World!".Select(static c => (int)c), seed: 42);
 

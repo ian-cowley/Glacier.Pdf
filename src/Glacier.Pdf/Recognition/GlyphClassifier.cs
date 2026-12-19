@@ -221,7 +221,8 @@ public static unsafe class GlyphClassifier
         foreach (var (pred, _) in pendingUnknowns)
         {
             if (!string.IsNullOrWhiteSpace(pred.DeclaredPostName) &&
-                AdobeGlyphList.TryResolve(pred.DeclaredPostName, out string postChar))
+                AdobeGlyphList.TryResolve(pred.DeclaredPostName, out string postChar) &&
+                ReferenceFontBank.KnownCharacterSet.Contains(postChar))
             {
                 double topVisual = pred.TopCandidates.Count > 0 ? pred.TopCandidates[0].Score : 0.0;
                 int postIdx = pred.TopCandidates.FindIndex(c => c.Character == postChar);
