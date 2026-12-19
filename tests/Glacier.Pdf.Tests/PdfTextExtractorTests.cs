@@ -8,16 +8,13 @@ using Xunit;
 
 public class PdfTextExtractorTests
 {
-    private const string CourierPath = @"C:\Windows\Fonts\cour.ttf";
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void ExtractBytes_RemappedPdf_WithCorruptToUnicodeAndTr3Text_RecoversCleanText(bool compressContent)
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
+        byte[] cour = File.ReadAllBytes(courPath);
         string cleanText =
             "SCENE 1 - MELBOURNE\n" +
             "The screenplay remains legible to human eyes.\f" +
@@ -48,9 +45,8 @@ public class PdfTextExtractorTests
     [Fact]
     public void ExtractBytes_NormalUnremappedPdf_PassesThroughCleanly()
     {
-        if (!File.Exists(CourierPath)) return;
-
-        byte[] cour = File.ReadAllBytes(CourierPath);
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
+        byte[] cour = File.ReadAllBytes(courPath);
         string cleanText = "This is a completely normal PDF document.\nLine two works out of the box.";
 
         byte[] pdf = TestDocumentFixtureBuilder.BuildNormalPdf(cour, cleanText, compressContentStream: true);

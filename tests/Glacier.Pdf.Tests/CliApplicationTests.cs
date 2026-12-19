@@ -10,8 +10,6 @@ using Xunit;
 
 public class CliApplicationTests
 {
-    private const string CourierPath = @"C:\Windows\Fonts\cour.ttf";
-
     [Fact]
     public void Run_Help_ReturnsZeroAndPrintsCommands()
     {
@@ -58,13 +56,12 @@ public class CliApplicationTests
     [Fact]
     public void Run_InspectFontAndExtractPdf_ReturnsValidJsonAndPng()
     {
-        if (!File.Exists(CourierPath)) return;
-
+        string courPath = TestFontResolver.RequirePrimaryMonospacePath();
         string tempPdf = Path.Combine(Path.GetTempPath(), $"glacier_pdf_doc_{Guid.NewGuid():N}.pdf");
         string tempPng = Path.Combine(Path.GetTempPath(), $"glacier_pdf_sheet_{Guid.NewGuid():N}.png");
         try
         {
-            byte[] cour = File.ReadAllBytes(CourierPath);
+            byte[] cour = File.ReadAllBytes(courPath);
             byte[] pdf = TestDocumentFixtureBuilder.BuildNormalPdf(cour, "Hello Glacier CLI.");
             File.WriteAllBytes(tempPdf, pdf);
 
@@ -79,7 +76,7 @@ public class CliApplicationTests
 
             using var inspectOut = new StringWriter();
             using var inspectErr = new StringWriter();
-            int inspectCode = CliApplication.Run(["inspect", CourierPath, "--glyph-sheet", tempPng, "--json"], inspectOut, inspectErr);
+            int inspectCode = CliApplication.Run(["inspect", courPath, "--glyph-sheet", tempPng, "--json"], inspectOut, inspectErr);
             Assert.Equal(0, inspectCode);
             Assert.True(File.Exists(tempPng));
             byte[] png = File.ReadAllBytes(tempPng);

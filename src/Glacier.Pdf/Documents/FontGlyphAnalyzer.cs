@@ -18,8 +18,16 @@ public static class FontGlyphAnalyzer
         DocumentExtractionOptions? options = null)
     {
         options ??= new DocumentExtractionOptions();
-        ReferenceFontBank bank = options.ResolveBank();
-        FontClassificationResult cls = GlyphClassifier.ClassifyFont(fontBytes, bank);
+        var (bank, ownsBank) = options.ResolveBank();
+        FontClassificationResult cls;
+        try
+        {
+            cls = GlyphClassifier.ClassifyFont(fontBytes, bank);
+        }
+        finally
+        {
+            if (ownsBank) bank.Dispose();
+        }
 
         var tokens = new List<DocumentGlyphToken>();
         foreach (Rune rune in encodedText.EnumerateRunes())
@@ -84,8 +92,16 @@ public static class FontGlyphAnalyzer
         DocumentExtractionOptions? options = null)
     {
         options ??= new DocumentExtractionOptions();
-        ReferenceFontBank bank = options.ResolveBank();
-        FontClassificationResult cls = GlyphClassifier.ClassifyFont(fontBytes, bank);
+        var (bank, ownsBank) = options.ResolveBank();
+        FontClassificationResult cls;
+        try
+        {
+            cls = GlyphClassifier.ClassifyFont(fontBytes, bank);
+        }
+        finally
+        {
+            if (ownsBank) bank.Dispose();
+        }
         return (cls, ToReport(cls));
     }
 

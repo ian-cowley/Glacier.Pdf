@@ -44,6 +44,7 @@ public static partial class HtmlDocumentTextExtractor
             RemoveHiddenText = options?.RemoveHiddenText ?? true,
             PreservePolicyNotices = options?.PreservePolicyNotices ?? true,
             BaseDirectory = options?.BaseDirectory ?? Path.GetDirectoryName(Path.GetFullPath(htmlPath)),
+            AllowLocalFileResolution = options?.AllowLocalFileResolution ?? false,
         };
         return ExtractHtml(html, effective);
     }
@@ -52,8 +53,22 @@ public static partial class HtmlDocumentTextExtractor
     {
         ArgumentNullException.ThrowIfNull(html);
         options ??= new DocumentExtractionOptions();
-        ReferenceFontBank bank = options.ResolveBank();
+        var (bank, ownsBank) = options.ResolveBank();
+        try
+        {
+            return ExtractHtmlCore(html, options, bank);
+        }
+        finally
+        {
+            if (ownsBank) bank.Dispose();
+        }
+    }
 
+    private static DocumentExtractionResult ExtractHtmlCore(
+        string html,
+        DocumentExtractionOptions options,
+        ReferenceFontBank bank)
+    {
         CompactHtmlDocument doc = CompactHtmlDocument.Parse(html);
 
         var result = new DocumentExtractionResult
@@ -86,18 +101,32 @@ public static partial class HtmlDocumentTextExtractor
                     child = doc.GetNextSiblingId(child);
                 }
             }
-            else if (!string.IsNullOrWhiteSpace(options.BaseDirectory) &&
+            else if (options.AllowLocalFileResolution &&
+                     !string.IsNullOrWhiteSpace(options.BaseDirectory) &&
                      tag.Equals("link", StringComparison.OrdinalIgnoreCase) &&
                      doc.TryGetAttribute(id, "rel", out var relVal) &&
                      relVal.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) &&
                      doc.TryGetAttribute(id, "href", out var hrefVal) &&
-                     !hrefVal.IsEmpty &&
-                     !hrefVal.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                     !hrefVal.IsEmpty)
             {
-                string fullCssPath = Path.GetFullPath(Path.Combine(options.BaseDirectory, hrefVal.ToString()));
-                if (File.Exists(fullCssPath))
+                if (TryResolveContainedLocalPath(options.BaseDirectory, hrefVal.ToString(), out string fullCssPath, out string? rejectReason))
                 {
-                    cssBlocks.Add(File.ReadAllText(fullCssPath, Encoding.UTF8));
+                    var fi = new FileInfo(fullCssPath);
+                    if (fi.Exists)
+                    {
+                        if (fi.Length <= PdfLimits.MaxCssBytes)
+                        {
+                            cssBlocks.Add(File.ReadAllText(fullCssPath, Encoding.UTF8));
+                        }
+                        else
+                        {
+                            result.Warnings.Add($"Skipped local stylesheet exceeding {PdfLimits.MaxCssBytes} bytes.");
+                        }
+                    }
+                }
+                else if (rejectReason is not null)
+                {
+                    result.Warnings.Add($"Blocked local stylesheet reference: {rejectReason}");
                 }
             }
         }
@@ -257,7 +286,7 @@ public static partial class HtmlDocumentTextExtractor
             string family = ExtractFamilyFromFontFace(block);
             if (string.IsNullOrWhiteSpace(family)) continue;
 
-            byte[]? fontBytes = LoadFontBytesFromBlock(block, options.BaseDirectory, result.Warnings);
+            byte[]? fontBytes = LoadFontBytesFromBlock(block, options.AllowLocalFileResolution ? options.BaseDirectory : null, result.Warnings);
             if (fontBytes is null || fontBytes.Length == 0) continue;
 
             try
@@ -306,23 +335,187 @@ public static partial class HtmlDocumentTextExtractor
                 int b64Idx = uri.IndexOf("base64,", StringComparison.OrdinalIgnoreCase);
                 if (b64Idx >= 0)
                 {
-                    return Convert.FromBase64String(uri[(b64Idx + 7)..]);
+                    string b64 = uri[(b64Idx + 7)..];
+                    if (b64.Length > PdfLimits.MaxBase64Chars || (b64.Length / 4L) * 3L > PdfLimits.MaxBase64DecodedBytes)
+                    {
+                        warnings.Add($"Blocked @font-face data URI exceeding maximum size ({PdfLimits.MaxBase64DecodedBytes} bytes).");
+                        return null;
+                    }
+                    try
+                    {
+                        byte[] decoded = Convert.FromBase64String(b64);
+                        if (decoded.Length > PdfLimits.MaxBase64DecodedBytes)
+                        {
+                            warnings.Add($"Blocked @font-face data URI exceeding maximum size ({PdfLimits.MaxBase64DecodedBytes} bytes).");
+                            return null;
+                        }
+                        return decoded;
+                    }
+                    catch (FormatException)
+                    {
+                        warnings.Add("Skipped malformed base64 @font-face data URI.");
+                        return null;
+                    }
                 }
             }
-            else if (!string.IsNullOrWhiteSpace(baseDir) &&
-                     !uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                     !uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            else if (!string.IsNullOrWhiteSpace(baseDir))
             {
-                string cleanRel = uri.Split('?', '#')[0];
-                string fullPath = Path.GetFullPath(Path.Combine(baseDir, cleanRel));
-                if (File.Exists(fullPath))
+                if (TryResolveContainedLocalPath(baseDir, uri, out string fullPath, out string? rejectReason))
                 {
-                    return File.ReadAllBytes(fullPath);
+                    var fi = new FileInfo(fullPath);
+                    if (fi.Exists)
+                    {
+                        if (fi.Length <= PdfLimits.MaxLocalFileBytes)
+                        {
+                            return File.ReadAllBytes(fullPath);
+                        }
+                        warnings.Add($"Blocked local font exceeding {PdfLimits.MaxLocalFileBytes} bytes.");
+                        return null;
+                    }
+                    warnings.Add("Referenced local font was not found.");
                 }
-                warnings.Add($"Referenced local font not found: {fullPath}");
+                else if (rejectReason is not null)
+                {
+                    warnings.Add($"Blocked local @font-face reference: {rejectReason}");
+                }
             }
         }
         return null;
+    }
+
+    private static bool TryResolveContainedLocalPath(
+        string baseDir,
+        string rawUri,
+        out string fullPath,
+        out string? rejectReason)
+    {
+        fullPath = string.Empty;
+        rejectReason = null;
+
+        string trimmed = rawUri.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return false;
+
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            rejectReason = "file: URIs are not permitted.";
+            return false;
+        }
+
+        string cleanRel = trimmed.Split('?', '#')[0];
+        try
+        {
+            cleanRel = Uri.UnescapeDataString(cleanRel);
+        }
+        catch (UriFormatException)
+        {
+            rejectReason = "Invalid URI encoding.";
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(cleanRel) || cleanRel.Contains('\0'))
+        {
+            rejectReason = "Invalid local path.";
+            return false;
+        }
+
+        int colonIdx = cleanRel.IndexOf(':');
+        if (colonIdx >= 0)
+        {
+            rejectReason = "URI schemes and drive-qualified paths are not permitted.";
+            return false;
+        }
+
+        if (Path.IsPathRooted(cleanRel) || cleanRel.StartsWith('/') || cleanRel.StartsWith('\\'))
+        {
+            rejectReason = "Absolute paths are not permitted.";
+            return false;
+        }
+
+        try
+        {
+            string baseFull = Path.GetFullPath(baseDir);
+            string canonicalBase = ResolvePathSymlinksRootDown(baseFull);
+            string baseWithSep = canonicalBase.EndsWith(Path.DirectorySeparatorChar)
+                ? canonicalBase
+                : canonicalBase + Path.DirectorySeparatorChar;
+
+            string candidateFull = Path.GetFullPath(Path.Combine(baseFull, cleanRel));
+            string canonicalCandidate = ResolvePathSymlinksRootDown(candidateFull);
+
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (!canonicalCandidate.StartsWith(baseWithSep, cmp))
+            {
+                rejectReason = "Path escapes base directory.";
+                return false;
+            }
+
+            fullPath = canonicalCandidate;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            rejectReason = "Could not safely resolve local path.";
+            return false;
+        }
+    }
+
+    private static string ResolvePathSymlinksRootDown(string fullPath)
+    {
+        string? root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root))
+        {
+            return fullPath;
+        }
+
+        string remainder = fullPath[root.Length..];
+        if (string.IsNullOrEmpty(remainder))
+        {
+            return root;
+        }
+
+        string current = root;
+        string[] segments = remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string segment in segments)
+        {
+            string candidate = Path.Combine(current, segment);
+            // Never call ResolveLinkTarget on volume roots (e.g. C:\ or /).
+            if (Directory.Exists(candidate))
+            {
+                var di = new DirectoryInfo(candidate);
+                if ((di.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    FileSystemInfo? target = di.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is not null)
+                    {
+                        candidate = target.FullName;
+                    }
+                }
+            }
+            else if (File.Exists(candidate))
+            {
+                var fi = new FileInfo(candidate);
+                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    FileSystemInfo? target = fi.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is not null)
+                    {
+                        candidate = target.FullName;
+                    }
+                }
+            }
+            current = candidate;
+        }
+
+        return Path.GetFullPath(current);
     }
 
     private static List<CssSimpleRule> ParseSimpleCssRules(string css)
@@ -550,9 +743,14 @@ public static partial class HtmlDocumentTextExtractor
         bool[] removedNodes,
         List<int> output)
     {
-        void Walk(int nodeId)
+        var stack = new Stack<int>();
+        var children = new List<int>();
+        stack.Push(rootId);
+
+        while (stack.Count > 0)
         {
-            if (nodeId > 0 && removedNodes[nodeId]) return;
+            int nodeId = stack.Pop();
+            if (nodeId > 0 && removedNodes[nodeId]) continue;
 
             CompactNodeKind kind = doc.GetKind(nodeId);
             if (kind == CompactNodeKind.Element)
@@ -561,7 +759,7 @@ public static partial class HtmlDocumentTextExtractor
                 if (tag.Equals("style", StringComparison.OrdinalIgnoreCase) ||
                     tag.Equals("script", StringComparison.OrdinalIgnoreCase))
                 {
-                    return;
+                    continue;
                 }
             }
             else if (kind == CompactNodeKind.Text)
@@ -570,18 +768,21 @@ public static partial class HtmlDocumentTextExtractor
                 {
                     output.Add(nodeId);
                 }
-                return;
+                continue;
             }
 
+            children.Clear();
             int child = doc.GetFirstChildId(nodeId);
             while (child >= 0)
             {
-                Walk(child);
+                children.Add(child);
                 child = doc.GetNextSiblingId(child);
             }
+            for (int i = children.Count - 1; i >= 0; i--)
+            {
+                stack.Push(children[i]);
+            }
         }
-
-        Walk(rootId);
     }
 
     private static string ExtractStructuredText(
@@ -591,10 +792,23 @@ public static partial class HtmlDocumentTextExtractor
         Dictionary<int, string> rewrittenTexts)
     {
         var sb = new StringBuilder();
+        var stack = new Stack<(int nodeId, bool isExit, bool isBlock)>();
+        var children = new List<int>();
+        stack.Push((rootId, false, false));
 
-        void Walk(int nodeId)
+        while (stack.Count > 0)
         {
-            if (nodeId > 0 && removedNodes[nodeId]) return;
+            var (nodeId, isExit, exitIsBlock) = stack.Pop();
+            if (isExit)
+            {
+                if (exitIsBlock && sb.Length > 0 && sb[^1] != '\n')
+                {
+                    sb.Append('\n');
+                }
+                continue;
+            }
+
+            if (nodeId > 0 && removedNodes[nodeId]) continue;
 
             CompactNodeKind kind = doc.GetKind(nodeId);
             if (kind == CompactNodeKind.Element)
@@ -603,12 +817,12 @@ public static partial class HtmlDocumentTextExtractor
                 if (tag.Equals("style", StringComparison.OrdinalIgnoreCase) ||
                     tag.Equals("script", StringComparison.OrdinalIgnoreCase))
                 {
-                    return;
+                    continue;
                 }
                 if (tag.Equals("br", StringComparison.OrdinalIgnoreCase))
                 {
                     sb.Append('\n');
-                    return;
+                    continue;
                 }
 
                 string tagStr = tag.ToString();
@@ -618,16 +832,21 @@ public static partial class HtmlDocumentTextExtractor
                     sb.Append('\n');
                 }
 
+                if (isBlock)
+                {
+                    stack.Push((nodeId, true, true));
+                }
+
+                children.Clear();
                 int child = doc.GetFirstChildId(nodeId);
                 while (child >= 0)
                 {
-                    Walk(child);
+                    children.Add(child);
                     child = doc.GetNextSiblingId(child);
                 }
-
-                if (isBlock && sb.Length > 0 && sb[^1] != '\n')
+                for (int i = children.Count - 1; i >= 0; i--)
                 {
-                    sb.Append('\n');
+                    stack.Push((children[i], false, false));
                 }
             }
             else if (kind == CompactNodeKind.Text)
@@ -638,9 +857,22 @@ public static partial class HtmlDocumentTextExtractor
 
                 sb.Append(WhitespaceCollapseRegex().Replace(raw, " "));
             }
+            else
+            {
+                children.Clear();
+                int child = doc.GetFirstChildId(nodeId);
+                while (child >= 0)
+                {
+                    children.Add(child);
+                    child = doc.GetNextSiblingId(child);
+                }
+                for (int i = children.Count - 1; i >= 0; i--)
+                {
+                    stack.Push((children[i], false, false));
+                }
+            }
         }
 
-        Walk(rootId);
         return sb.ToString();
     }
 
@@ -652,20 +884,35 @@ public static partial class HtmlDocumentTextExtractor
         bool stripHandlers)
     {
         var sb = new StringBuilder(1024);
+        var stack = new Stack<(int nodeId, string? closeTag)>();
+        var children = new List<int>();
+        stack.Push((0, null));
 
-        void Walk(int nodeId)
+        while (stack.Count > 0)
         {
-            if (nodeId > 0 && removedNodes[nodeId]) return;
+            var (nodeId, closeTag) = stack.Pop();
+            if (closeTag is not null)
+            {
+                sb.Append("</").Append(closeTag).Append('>');
+                continue;
+            }
+
+            if (nodeId > 0 && removedNodes[nodeId]) continue;
 
             CompactNodeKind kind = doc.GetKind(nodeId);
             switch (kind)
             {
                 case CompactNodeKind.Document:
+                    children.Clear();
                     int docChild = doc.GetFirstChildId(nodeId);
                     while (docChild >= 0)
                     {
-                        Walk(docChild);
+                        children.Add(docChild);
                         docChild = doc.GetNextSiblingId(docChild);
+                    }
+                    for (int i = children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((children[i], null));
                     }
                     break;
 
@@ -689,7 +936,7 @@ public static partial class HtmlDocumentTextExtractor
                     }
                     sb.Append('>');
 
-                    if (VoidTags.Contains(tagName)) return;
+                    if (VoidTags.Contains(tagName)) break;
 
                     if (tagName.Equals("style", StringComparison.OrdinalIgnoreCase))
                     {
@@ -712,18 +959,23 @@ public static partial class HtmlDocumentTextExtractor
                             }
                             sc = doc.GetNextSiblingId(sc);
                         }
+                        sb.Append("</").Append(tagName).Append('>');
                     }
                     else
                     {
+                        stack.Push((nodeId, tagName));
+                        children.Clear();
                         int child = doc.GetFirstChildId(nodeId);
                         while (child >= 0)
                         {
-                            Walk(child);
+                            children.Add(child);
                             child = doc.GetNextSiblingId(child);
                         }
+                        for (int i = children.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push((children[i], null));
+                        }
                     }
-
-                    sb.Append("</").Append(tagName).Append('>');
                     break;
                 }
 
@@ -740,7 +992,6 @@ public static partial class HtmlDocumentTextExtractor
             }
         }
 
-        Walk(0);
         return sb.ToString();
     }
 
