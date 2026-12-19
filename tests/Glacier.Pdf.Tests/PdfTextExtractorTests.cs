@@ -52,7 +52,9 @@ public class PdfTextExtractorTests
         byte[] pdf = TestDocumentFixtureBuilder.BuildNormalPdf(cour, cleanText, compressContentStream: true);
         DocumentExtractionResult result = PdfTextExtractor.ExtractBytes(pdf);
 
-        Assert.False(result.HasRemappedFonts);
+        string fontDiag = string.Join("; ", result.Fonts.Select(static f =>
+            $"{f.Name}/{f.FamilyName}: remapped={f.HasRemappedCmap}, mono={f.IsMonospaced}, mapped={f.MappedGlyphCount}, cls={f.ClassifiedGlyphCount}, pua={f.PuaGlyphRatio:0.###}, mismatch={f.VisualMismatchRatio:0.###}, badPost={f.InconsistentPostNameCount}, conf={f.MeanConfidence:0.###}"));
+        Assert.False(result.HasRemappedFonts, $"Unexpected remapped flag on '{courPath}': {fontDiag}");
         Assert.False(result.PolicyNoticeDetected);
         Assert.Equal(cleanText, result.ExtractedText);
     }
