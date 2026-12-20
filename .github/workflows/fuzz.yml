@@ -1,0 +1,99 @@
+name: SharpFuzz (libFuzzer)
+
+on:
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'fuzz/**'
+      - 'Directory.Packages.props'
+      - '.github/workflows/fuzz.yml'
+  schedule:
+    - cron: '51 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: 'Seconds per fuzz target (1-600)'
+        required: false
+        default: '30'
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  libfuzzer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      EVENT_NAME: ${{ github.event_name }}
+      DISPATCH_MAX_TIME: ${{ inputs.max_total_time }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install SharpFuzz CLI
+        run: dotnet tool install --tool-path .tools SharpFuzz.CommandLine --version 2.3.0
+
+      - name: Setup NuGet sources
+        env:
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_PACKAGES_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          dotnet nuget add source --name "github-packages" --username "$GITHUB_OWNER" --password "$GITHUB_PACKAGES_TOKEN" --store-password-in-clear-text "https://nuget.pkg.github.com/$GITHUB_OWNER/index.json" || true
+
+      - name: Download libfuzzer-dotnet (pinned SHA-256)
+        run: |
+          curl -fsSL -o libfuzzer-dotnet-ubuntu "https://github.com/Metalnem/libfuzzer-dotnet/releases/download/v2025.05.02.0904/libfuzzer-dotnet-ubuntu"
+          echo "c2c2a90d94c409a4af339a0d4f244e0442c5a5d249be0f1252ba07871f285958  libfuzzer-dotnet-ubuntu" | sha256sum -c -
+          chmod +x libfuzzer-dotnet-ubuntu
+
+      - name: Publish Fuzz Harness
+        run: |
+          dotnet publish fuzz/Glacier.Pdf.Fuzz/Glacier.Pdf.Fuzz.csproj             --configuration Release             --framework net10.0             --output fuzz-out
+
+      - name: Run Seed Smoke Replay (Uninstrumented)
+        run: |
+          for TARGET in pdf sfnt; do
+            dotnet fuzz-out/Glacier.Pdf.Fuzz.dll --target "$TARGET" --smoke "fuzz/seeds/$TARGET"
+          done
+
+      - name: Instrument Target Assembly
+        run: ./.tools/sharpfuzz fuzz-out/Glacier.Pdf.dll
+
+      - name: Run libFuzzer Targets
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            MAX_TIME=90
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MAX_TIME="${DISPATCH_MAX_TIME:-30}"
+          else
+            MAX_TIME=15
+          fi
+
+          if [[ ! "$MAX_TIME" =~ ^[1-9][0-9]{0,2}$ ]] || (( MAX_TIME > 600 )); then
+            echo "::error::Invalid max_total_time '$MAX_TIME' (expected integer 1..600)."
+            exit 2
+          fi
+
+          for TARGET in pdf sfnt; do
+            echo "=== Fuzzing $TARGET (${MAX_TIME}s) ==="
+            mkdir -p "fuzz-corpus/$TARGET" "fuzz-artifacts/$TARGET"
+            GLACIER_FUZZ_TARGET="$TARGET" ./libfuzzer-dotnet-ubuntu               -timeout=10               -max_len=65536               -rss_limit_mb=2048               -max_total_time="$MAX_TIME"               -artifact_prefix="fuzz-artifacts/$TARGET/"               --target_path=dotnet               --target_arg="fuzz-out/Glacier.Pdf.Fuzz.dll"               "fuzz-corpus/$TARGET"               "fuzz/seeds/$TARGET"
+          done
+
+      - name: Upload Crash Artifacts on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-Glacier.Pdf
+          path: fuzz-artifacts/
+          if-no-files-found: ignore

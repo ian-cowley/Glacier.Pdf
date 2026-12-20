@@ -1017,6 +1017,11 @@ internal sealed class PdfBufferParser(byte[] buf)
         if (b == '/') return ReadName(ref pos);
 
         string token = ReadBareToken(ref pos);
+        if (token.Length == 0)
+        {
+            pos++;
+            return PdfNull.Instance;
+        }
         if (token == "true") return new PdfBool(true);
         if (token == "false") return new PdfBool(false);
         if (token == "null") return PdfNull.Instance;
@@ -1064,8 +1069,9 @@ internal sealed class PdfBufferParser(byte[] buf)
             }
 
             if (pos >= buf.Length) break;
+            int before = pos;
             PdfObject keyObj = ReadObject(ref pos, depth: depth);
-            if (keyObj is not PdfName keyName)
+            if (pos == before || keyObj is not PdfName keyName)
             {
                 break;
             }

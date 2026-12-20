@@ -121,12 +121,15 @@ public static class SfntFontParser
         {
             int rec = 12 + i * 16;
             string tag = SfntBinaryPrimitives.ReadTag(span, rec);
-            int offset = (int)SfntBinaryPrimitives.ReadUInt32(span, rec + 8);
-            int length = (int)SfntBinaryPrimitives.ReadUInt32(span, rec + 12);
-            if (offset < 0 || length < 0 || offset + length > sfntBytes.Length)
+            uint offsetU = SfntBinaryPrimitives.ReadUInt32(span, rec + 8);
+            uint lengthU = SfntBinaryPrimitives.ReadUInt32(span, rec + 12);
+            if ((ulong)offsetU + lengthU > (ulong)sfntBytes.Length)
             {
                 continue;
             }
+
+            int offset = (int)offsetU;
+            int length = (int)lengthU;
 
             byte[] slice = new byte[length];
             Buffer.BlockCopy(sfntBytes, offset, slice, 0, length);
@@ -322,11 +325,13 @@ public static class SfntFontParser
             int rec = 4 + i * 8;
             ushort platformId = SfntBinaryPrimitives.ReadUInt16(cmap, rec);
             ushort encodingId = SfntBinaryPrimitives.ReadUInt16(cmap, rec + 2);
-            int subOffset = (int)SfntBinaryPrimitives.ReadUInt32(cmap, rec + 4);
-            if (subOffset < 0 || subOffset + 2 > cmap.Length)
+            uint subOffsetU = SfntBinaryPrimitives.ReadUInt32(cmap, rec + 4);
+            if ((ulong)subOffsetU + 2 > (ulong)cmap.Length)
             {
                 continue;
             }
+
+            int subOffset = (int)subOffsetU;
 
             ushort format = SfntBinaryPrimitives.ReadUInt16(cmap, subOffset);
             int priority = (platformId, encodingId, format) switch
