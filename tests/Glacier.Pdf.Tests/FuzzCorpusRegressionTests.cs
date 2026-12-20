@@ -87,4 +87,19 @@ public sealed class FuzzCorpusRegressionTests
 
         Assert.Throws<InvalidDataException>(() => SfntFontParser.Parse(buf));
     }
+
+    [Fact]
+    public void Pdf_UnmatchedDictCloseDelimiter_TerminatesWithoutInfiniteLoop()
+    {
+        // Regression from SharpFuzz/libFuzzer: lone '>' delimiter inside dictionary caused infinite loop.
+        byte[] pdfBytes = Convert.FromBase64String(
+            "JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPz4KZW5kb2JqCjIiMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFtdIC9Db3VudCAwID4+CmVuZG9iagolJUVPRgo=");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = PdfTextExtractor.ExtractBytes(pdfBytes);
+        sw.Stop();
+
+        Assert.NotNull(result);
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"Malformed PDF took {sw.ElapsedMilliseconds} ms (limit 2000 ms).");
+    }
 }
