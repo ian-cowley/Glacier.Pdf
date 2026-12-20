@@ -102,4 +102,22 @@ public sealed class FuzzCorpusRegressionTests
         Assert.NotNull(result);
         Assert.True(sw.ElapsedMilliseconds < 2000, $"Malformed PDF took {sw.ElapsedMilliseconds} ms (limit 2000 ms).");
     }
+
+    [Fact]
+    public void Sfnt_SignedInt32OffsetLengthOverflow_DoesNotThrowArgumentException()
+    {
+        // Regression from SharpFuzz/libFuzzer: signed int32 offset + length overflow bypassed bounds guard
+        // and caused Buffer.BlockCopy to throw ArgumentException.
+        byte[] sfntBytes = Convert.FromBase64String("AAEAAAABAAAAANjYW9jY2AD///8uTmhoaGgAAAA=");
+
+        try
+        {
+            var font = SfntFontParser.Parse(sfntBytes);
+            Assert.NotNull(font);
+        }
+        catch (InvalidDataException)
+        {
+            // Expected for invalid/malformed SFNT table payloads.
+        }
+    }
 }
