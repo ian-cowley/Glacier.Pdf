@@ -92,7 +92,7 @@ jobs:
 
       - name: Upload Crash Artifacts on Failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts-Glacier.Pdf
           path: fuzz-artifacts/
