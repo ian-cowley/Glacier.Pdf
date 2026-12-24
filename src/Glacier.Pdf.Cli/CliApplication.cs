@@ -7,16 +7,18 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using Glacier.Pdf.Documents;
+using Glacier.Pdf.Markdown;
+using Glacier.Pdf.Mcp;
 using Glacier.Pdf.Recognition;
 using Glacier.Scrape.Sanitization;
 
 /// <summary>
-/// Command-line runner for <c>glacier-pdf</c> (<c>extract</c>, <c>inspect</c>, <c>sanitize</c>).
+/// Command-line runner for <c>glacier-pdf</c> (<c>extract</c>, <c>markdown</c>, <c>inspect</c>, <c>sanitize</c>, <c>mcp</c>).
 /// Uses <see cref="Utf8JsonWriter"/> exclusively for zero-reflection Native AOT compatibility.
 /// </summary>
 public static class CliApplication
 {
-    public static int Run(string[] args, TextWriter? stdout = null, TextWriter? stderr = null)
+    public static int Run(string[] args, TextWriter? stdout = null, TextWriter? stderr = null, TextReader? stdin = null)
     {
         TextWriter outWriter = stdout ?? Console.Out;
         TextWriter errWriter = stderr ?? Console.Error;
@@ -35,8 +37,10 @@ public static class CliApplication
             return command switch
             {
                 "extract" => RunExtract(rest, outWriter, errWriter),
+                "markdown" or "md" => RunMarkdown(rest, outWriter, errWriter),
                 "inspect" => RunInspect(rest, outWriter, errWriter),
                 "sanitize" => RunSanitize(rest, outWriter, errWriter),
+                "mcp" => RunMcp(rest, outWriter, errWriter, stdin),
                 _ => UnknownCommand(command, errWriter),
             };
         }
@@ -182,7 +186,13 @@ public static class CliApplication
             "text" => result.ExtractedText,
             "html" => result.SanitizedHtml ?? result.ExtractedText,
             "json" => SerializeExtractionResultJson(result),
-            _ => throw new ArgumentException($"Invalid --format '{format}'. Expected text, html, or json."),
+            "markdown" or "md" => fontPath is null && inputPath is not null
+                ? DocumentMarkdownConverter.ConvertFile(inputPath, new DocumentMarkdownOptions
+                {
+                    ExtractionOptions = options,
+                }).Markdown
+                : result.ExtractedText,
+            _ => throw new ArgumentException($"Invalid --format '{format}'. Expected text, html, markdown, or json."),
         };
 
         if (outputPath is not null)
@@ -492,6 +502,212 @@ public static class CliApplication
         w.WriteEndObject();
     }
 
+    private static int RunMarkdown(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string? inputPath = null;
+        string? outputPath = null;
+        string? pagesSpec = null;
+        string? refFontPath = null;
+        int? maxChars = null;
+        bool includeFrontmatter = true;
+        bool includePageHeaders = true;
+        bool forceVisual = false;
+        bool keepHidden = false;
+        bool omitNotices = false;
+        bool asJson = false;
+        bool verbose = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            switch (a)
+            {
+                case "-h":
+                case "--help":
+                    PrintUsage(stdout);
+                    return 0;
+                case "-o":
+                case "--output":
+                    outputPath = RequireArg(args, ref i, a);
+                    break;
+                case "--pages":
+                    pagesSpec = RequireArg(args, ref i, a);
+                    break;
+                case "--ref-font":
+                    refFontPath = RequireArg(args, ref i, a);
+                    break;
+                case "--max-chars":
+                    string rawMax = RequireArg(args, ref i, a);
+                    if (!int.TryParse(rawMax, out int parsedMax) || parsedMax < 1)
+                        throw new ArgumentException($"Invalid --max-chars '{rawMax}'. Expected positive integer.");
+                    maxChars = parsedMax;
+                    break;
+                case "--no-frontmatter":
+                    includeFrontmatter = false;
+                    break;
+                case "--no-page-headers":
+                    includePageHeaders = false;
+                    break;
+                case "--force-visual":
+                    forceVisual = true;
+                    break;
+                case "--keep-hidden":
+                    keepHidden = true;
+                    break;
+                case "--omit-policy-notices":
+                    omitNotices = true;
+                    break;
+                case "--json":
+                    asJson = true;
+                    break;
+                case "--verbose":
+                    verbose = true;
+                    break;
+                default:
+                    if (a.StartsWith('-'))
+                        throw new ArgumentException($"Unknown option '{a}'.");
+                    inputPath ??= a;
+                    break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(inputPath))
+            throw new ArgumentException("Missing input file path for markdown command.");
+        if (!File.Exists(inputPath))
+            throw new FileNotFoundException($"Input file not found: {inputPath}");
+
+        var (startPage, endPage) = ParsePagesSpec(pagesSpec);
+        byte[]? refFontBytes = refFontPath is not null ? File.ReadAllBytes(refFontPath) : null;
+
+        DocumentMarkdownResult md = DocumentMarkdownConverter.ConvertFile(
+            inputPath,
+            new DocumentMarkdownOptions
+            {
+                StartPage = startPage,
+                EndPage = endPage,
+                IncludeFrontmatter = includeFrontmatter,
+                IncludePageHeaders = includePageHeaders,
+                MaxCharacters = maxChars,
+                ExtractionOptions = new DocumentExtractionOptions
+                {
+                    ReferenceFontBytes = refFontBytes,
+                    ForceVisualRecovery = forceVisual,
+                    RemoveHiddenText = !keepHidden,
+                    PreservePolicyNotices = !omitNotices,
+                },
+            });
+
+        if (verbose)
+        {
+            stderr.WriteLine(
+                $"[{md.SourceKind}] Pages={md.IncludedPageCount}/{md.PageCount}, EstRawTokens={md.EstimatedRawTokens}, EstMdTokens={md.EstimatedMarkdownTokens}, Savings={md.EstimatedTokenSavingsPercent:0.0}%, Truncated={md.Truncated}");
+            if (md.Extraction is not null)
+            {
+                foreach (string w in md.Extraction.Warnings)
+                    stderr.WriteLine($"  Warning: {w}");
+            }
+        }
+
+        string payload = asJson ? SerializeMarkdownResultJson(md) : md.Markdown;
+        if (outputPath is not null)
+        {
+            File.WriteAllText(outputPath, payload, Encoding.UTF8);
+            stderr.WriteLine($"Wrote Markdown output to {outputPath}");
+        }
+        else
+        {
+            stdout.WriteLine(payload);
+        }
+
+        return 0;
+    }
+
+    private static int RunMcp(string[] args, TextWriter stdout, TextWriter stderr, TextReader? stdin)
+    {
+        string? allowedDir = null;
+        bool allowAnyPath = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            switch (a)
+            {
+                case "-h":
+                case "--help":
+                    PrintUsage(stdout);
+                    return 0;
+                case "--allowed-dir":
+                    allowedDir = RequireArg(args, ref i, a);
+                    break;
+                case "--allow-any-path":
+                    allowAnyPath = true;
+                    break;
+                default:
+                    throw new ArgumentException($"Unknown option '{a}' for mcp command.");
+            }
+        }
+
+        using var server = stdin is not null
+            ? new PdfMcpServer(stdin, stdout, allowedDir, allowAnyPath)
+            : new PdfMcpServer(allowedDir, allowAnyPath);
+
+        stderr.WriteLine($"Glacier.Pdf MCP Server started (allowedDir={server.AllowedBaseDirectory}, allowAnyPath={server.AllowAnyPath}).");
+        server.RunAsync().GetAwaiter().GetResult();
+        return 0;
+    }
+
+    private static (int? StartPage, int? EndPage) ParsePagesSpec(string? spec)
+    {
+        if (string.IsNullOrWhiteSpace(spec))
+            return (null, null);
+
+        string trimmed = spec.Trim();
+        int dash = trimmed.IndexOf('-');
+        if (dash < 0)
+        {
+            if (!int.TryParse(trimmed, out int single) || single < 1)
+                throw new ArgumentException($"Invalid --pages value '{spec}'. Expected N or N-M (1-based).");
+            return (single, single);
+        }
+
+        string left = trimmed[..dash].Trim();
+        string right = trimmed[(dash + 1)..].Trim();
+        if (!int.TryParse(left, out int start) || start < 1 ||
+            !int.TryParse(right, out int end) || end < start)
+        {
+            throw new ArgumentException($"Invalid --pages range '{spec}'. Expected N-M with 1 <= N <= M.");
+        }
+        return (start, end);
+    }
+
+    private static string SerializeMarkdownResultJson(DocumentMarkdownResult md)
+    {
+        using var ms = new MemoryStream();
+        using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
+        {
+            w.WriteStartObject();
+            w.WriteString("sourceKind", md.SourceKind);
+            w.WriteNumber("pageCount", md.PageCount);
+            w.WriteNumber("includedPageCount", md.IncludedPageCount);
+            w.WriteBoolean("truncated", md.Truncated);
+            w.WriteNumber("estimatedRawTokens", md.EstimatedRawTokens);
+            w.WriteNumber("estimatedMarkdownTokens", md.EstimatedMarkdownTokens);
+            w.WriteNumber("estimatedTokenSavingsPercent", md.EstimatedTokenSavingsPercent);
+            w.WriteBoolean("hasRemappedFonts", md.Extraction?.HasRemappedFonts ?? false);
+            w.WriteBoolean("policyNoticeDetected", md.Extraction?.PolicyNoticeDetected ?? false);
+            w.WriteString("markdown", md.Markdown);
+            w.WriteStartArray("warnings");
+            if (md.Extraction is not null)
+            {
+                foreach (string warning in md.Extraction.Warnings)
+                    w.WriteStringValue(warning);
+            }
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
     private static int UnknownCommand(string cmd, TextWriter stderr)
     {
         stderr.WriteLine($"Unknown command '{cmd}'. Run --help for usage.");
@@ -510,22 +726,30 @@ public static class CliApplication
     private static void PrintUsage(TextWriter stdout)
     {
         stdout.WriteLine("""
-glacier-pdf - Pure C# .NET 10 PDF/HTML Text Extractor & Visual Font Recovery Tool
+glacier-pdf - Pure C# .NET 10 PDF/HTML Text Extractor, Markdown Converter & MCP Server
 
 Usage:
   glacier-pdf extract <input.pdf|input.html> [options]
   glacier-pdf extract --font <font.ttf|otf|woff|woff2> (--text <str> | --text-file <file>) [options]
+  glacier-pdf markdown <file> [-o <out.md>] [--pages <N|N-M>] [--no-frontmatter] [--no-page-headers] [--max-chars <N>] [--json] [--verbose]
   glacier-pdf inspect <file.pdf|file.html|font> [--ref-font <font>] [--glyph-sheet <out.png>] [--json]
   glacier-pdf sanitize <file.txt|file.html> [-o <out>] [--omit-policy-notices] [--json]
+  glacier-pdf mcp [--allowed-dir <dir>] [--allow-any-path]
 
 Options:
   -o, --output <path>        Write recovered output to file instead of stdout
-  --format <text|html|json>  Output format for extract (default: text)
+  --format <text|html|md|json> Output format for extract (default: text)
+  --pages <N|N-M>            1-based page or page range to convert (PDF only)
+  --no-frontmatter           Omit YAML metadata header from markdown output
+  --no-page-headers          Omit ## Page N separators in multi-page PDFs
+  --max-chars <N>            Truncate markdown output cleanly at character budget
   --report <path>            Write full forensic JSON diagnostics report
   --ref-font <path>          Provide a reference font for Stage 0 outline matching
   --force-visual             Run visual glyph classification on all embedded fonts
   --keep-hidden              Retain hidden/invisible PDF or HTML elements
   --omit-policy-notices      Omit detected AI/copyright policy notices instead of preserving them
+  --allowed-dir <dir>        Restrict MCP server file access to this directory
+  --allow-any-path           Disable MCP directory containment (explicit opt-in)
   --verbose                  Print font integrity and sanitization findings to stderr
 """);
     }

@@ -38,8 +38,23 @@ Run the `glacier-pdf` Native AOT CLI from source:
 
 ```powershell
 dotnet run --project src/Glacier.Pdf.Cli -- extract document.pdf --verbose
+dotnet run --project src/Glacier.Pdf.Cli -- markdown document.pdf --pages 1-5 -o document.md
 dotnet run --project src/Glacier.Pdf.Cli -- inspect obfuscated.woff2 --glyph-sheet sheet.png
 dotnet run --project src/Glacier.Pdf.Cli -- sanitize page.html --json
+dotnet run --project src/Glacier.Pdf.Cli -- mcp --allowed-dir C:\path\to\docs
+```
+
+Configure `glacier-pdf mcp` as a zero-Python stdio MCP server for Antigravity, Claude Code, or `Glacier.Agent`:
+
+```json
+{
+  "mcpServers": {
+    "glacier-pdf": {
+      "command": "glacier-pdf",
+      "args": ["mcp", "--allowed-dir", "/path/to/docs"]
+    }
+  }
+}
 ```
 
 ## Key Capabilities
@@ -50,6 +65,8 @@ dotnet run --project src/Glacier.Pdf.Cli -- sanitize page.html --json
 | **Visual Glyph Recovery (`GlyphClassifier`)** | Recovers text when `/ToUnicode` or font `cmap` mappings are missing, remapped, or PUA-obfuscated | `Glacier.Graphics` rasterization + `Glacier.Tensor` AVX-512 GEMM + `Glacier.Vector` SIMD NCC + `ContextualGlyphRefiner` |
 | **HTML `@font-face` Extractor (`HtmlDocumentTextExtractor`)** | Inline data URIs, local `.ttf`/`.otf`/`.woff`/`.woff2` stylesheets, hidden DOM/CSS/event traps | Built on `Glacier.Scrape` (`CompactHtmlDocument`, `TextSanitizer`) and `WoffDecoder` |
 | **Document Hygiene & Policy Audit** | Hidden `Tr 3` text, sub-1pt glyphs, `ca 0`, white fill, stealth Unicode, copyright/AI opt-out notices | Removes hidden traps and detects notices (`PreservePolicyNotices = true` default) |
+| **Document-to-Markdown (`DocumentMarkdownConverter`)** | Zero-Python Markdown conversion for PDF (heading/bullet/code heuristics + page slicing), HTML, CSV, TSV, JSON, XML, and text with token-savings frontmatter | Reuses `Glacier.Scrape`'s `HtmlToMarkdownConverter` and `TextSanitizer` |
+| **Native AOT MCP Server (`PdfMcpServer`)** | Stdio JSON-RPC `2024-11-05` server exposing `convert_to_markdown`, `inspect_document`, `sanitize_text`, and `ping` with directory/symlink containment | Zero reflection (`JsonDocument` + `Utf8JsonWriter`) |
 | **Glyph Contact Sheets (`GlyphSheetRenderer`)** | Exports RGB24 PNG sheets showing glyph outlines, GIDs, recovered characters, and `post` checks | Parallel cell-localized analytical coverage + warm `GlyphAtlas` + SIMD `PngFilters` |
 
 ## Benchmarks

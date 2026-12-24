@@ -67,6 +67,23 @@ public sealed record FontIntegrityReport(
     double MeanConfidence);
 
 /// <summary>
+/// A single visible text line extracted from a PDF page alongside dominant typography metadata.
+/// </summary>
+public sealed record ExtractedTextLine(
+    string Text,
+    double FontSize,
+    bool IsBold,
+    bool IsMonospace);
+
+/// <summary>
+/// Extracted text and typography lines for a single 1-based PDF page.
+/// </summary>
+public sealed record ExtractedDocumentPage(
+    int PageNumber,
+    string Text,
+    IReadOnlyList<ExtractedTextLine> Lines);
+
+/// <summary>
 /// Complete extraction, font integrity, and sanitization output returned by <c>Glacier.Pdf</c>.
 /// </summary>
 public sealed class DocumentExtractionResult
@@ -76,6 +93,8 @@ public sealed class DocumentExtractionResult
     public required string SourceKind { get; init; }
     public bool HasRemappedFonts => Fonts.Any(static f => f.HasRemappedCmap);
     public bool PolicyNoticeDetected { get; init; }
+    public List<ExtractedDocumentPage> Pages { get; } = [];
+    public int PageCount => Pages.Count;
     public List<FontIntegrityReport> Fonts { get; } = [];
     public List<SanitizationFinding> Findings { get; } = [];
     public List<string> Warnings { get; } = [];
@@ -87,6 +106,7 @@ internal static class DocumentExtractionResultExtensions
         this DocumentExtractionResult target,
         DocumentExtractionResult source)
     {
+        target.Pages.AddRange(source.Pages);
         target.Fonts.AddRange(source.Fonts);
         target.Findings.AddRange(source.Findings);
         target.Warnings.AddRange(source.Warnings);

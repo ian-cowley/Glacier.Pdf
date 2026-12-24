@@ -73,14 +73,14 @@ public static class PdfTextExtractor
         {
             if (p > 0)
             {
-                runs.Add(PdfTextRun.PageBreak());
+                runs.Add(PdfTextRun.PageBreak(p + 1));
             }
 
             var (pageDict, inheritedRes) = pageNodes[p];
             PdfDict? resources = MergeResources(doc, inheritedRes, doc.ResolveDict(pageDict.GetOrDefault("Resources")));
             byte[] contentBytes = ReadPageContents(doc, pageDict);
 
-            var interpreter = new PageContentInterpreter(doc, resources, fontCache, runs, result.Warnings);
+            var interpreter = new PageContentInterpreter(doc, resources, fontCache, runs, result.Warnings, pageNumber: p + 1);
             interpreter.Execute(contentBytes);
         }
 
@@ -180,11 +180,79 @@ public static class PdfTextExtractor
         }
 
         var sb = new StringBuilder();
+        var pageLineBuilders = new Dictionary<int, List<ExtractedTextLine>>();
+        var pageTextBuilders = new Dictionary<int, StringBuilder>();
+        var currentLineSb = new StringBuilder();
+        int currentPage = 1;
+        double lineWeightedSize = 0;
+        int lineVisibleChars = 0;
+        int lineBoldChars = 0;
+        int lineMonoChars = 0;
+
+        void FlushCurrentLine(int pageNum)
+        {
+            if (currentLineSb.Length == 0) return;
+            string rawLine = currentLineSb.ToString();
+            currentLineSb.Clear();
+
+            string trimmedLine = TextSanitizer.Sanitize(
+                rawLine,
+                new TextSanitizationOptions
+                {
+                    RemoveStealthUnicode = true,
+                    DetectPolicyNotices = false,
+                    PreservePolicyNotices = options.PreservePolicyNotices,
+                }).SanitizedText.Trim();
+
+            if (trimmedLine.Length > 0)
+            {
+                double domSize = lineVisibleChars > 0 ? lineWeightedSize / lineVisibleChars : 12.0;
+                bool isBold = lineVisibleChars > 0 && lineBoldChars * 2 >= lineVisibleChars;
+                bool isMono = lineVisibleChars > 0 && lineMonoChars * 2 >= lineVisibleChars;
+                if (!pageLineBuilders.TryGetValue(pageNum, out var linesList))
+                {
+                    linesList = [];
+                    pageLineBuilders[pageNum] = linesList;
+                }
+                linesList.Add(new ExtractedTextLine(trimmedLine, domSize, isBold, isMono));
+            }
+
+            lineWeightedSize = 0;
+            lineVisibleChars = 0;
+            lineBoldChars = 0;
+            lineMonoChars = 0;
+        }
+
+        StringBuilder GetPageTextBuilder(int pageNum)
+        {
+            if (!pageTextBuilders.TryGetValue(pageNum, out var psb))
+            {
+                psb = new StringBuilder();
+                pageTextBuilders[pageNum] = psb;
+            }
+            return psb;
+        }
+
         foreach (PdfTextRun run in runs)
         {
             if (run.IsBreak)
             {
                 sb.Append(run.LiteralBreak);
+                if (run.IsPageBreak)
+                {
+                    FlushCurrentLine(currentPage);
+                    currentPage = run.PageNumber;
+                }
+                else if (run.LiteralBreak.Contains('\n'))
+                {
+                    FlushCurrentLine(currentPage);
+                    GetPageTextBuilder(currentPage).Append(run.LiteralBreak);
+                }
+                else
+                {
+                    currentLineSb.Append(run.LiteralBreak);
+                    GetPageTextBuilder(currentPage).Append(run.LiteralBreak);
+                }
                 continue;
             }
 
@@ -209,6 +277,33 @@ public static class PdfTextExtractor
             }
 
             sb.Append(decoded);
+            if (decoded.Length > 0)
+            {
+                currentPage = run.PageNumber;
+                GetPageTextBuilder(currentPage).Append(decoded);
+                currentLineSb.Append(decoded);
+                int charLen = decoded.Length;
+                bool isMono = run.IsMonospace || run.Font?.Classification?.Calibration.IsMonospaced == true;
+                lineWeightedSize += run.FontSize * charLen;
+                lineVisibleChars += charLen;
+                if (run.IsBold) lineBoldChars += charLen;
+                if (isMono) lineMonoChars += charLen;
+            }
+        }
+        FlushCurrentLine(currentPage);
+
+        var pageSanitizeOpts = new TextSanitizationOptions
+        {
+            RemoveStealthUnicode = true,
+            DetectPolicyNotices = false,
+            PreservePolicyNotices = options.PreservePolicyNotices,
+        };
+        for (int p = 1; p <= pageNodes.Count; p++)
+        {
+            string rawPageText = pageTextBuilders.TryGetValue(p, out var psb) ? psb.ToString() : string.Empty;
+            string cleanPageText = TextSanitizer.Sanitize(rawPageText, pageSanitizeOpts).SanitizedText;
+            List<ExtractedTextLine> pageLines = pageLineBuilders.TryGetValue(p, out var pl) ? pl : [];
+            result.Pages.Add(new ExtractedDocumentPage(p, cleanPageText, pageLines));
         }
 
         TextSanitizationResult sanitized = TextSanitizer.Sanitize(
@@ -465,7 +560,8 @@ public static class PdfTextExtractor
         HashSet<PdfStream>? activeForms = null,
         FormBudget? formBudget = null,
         int formDepth = 0,
-        GraphicsState? initialState = null)
+        GraphicsState? initialState = null,
+        int pageNumber = 1)
     {
         private readonly Stack<GraphicsState> _stateStack = new();
         private readonly HashSet<PdfStream> _activeForms = activeForms ?? new HashSet<PdfStream>(ReferenceEqualityComparer.Instance);
@@ -680,7 +776,18 @@ public static class PdfTextExtractor
                 reason = string.Empty;
             }
 
-            runs.Add(new PdfTextRun(_state.CurrentFont, bytes, isHidden, category, reason, IsBreak: false, string.Empty));
+            runs.Add(new PdfTextRun(
+                _state.CurrentFont,
+                bytes,
+                isHidden,
+                category,
+                reason,
+                IsBreak: false,
+                string.Empty,
+                PageNumber: pageNumber,
+                FontSize: effSize > 0 ? effSize : Math.Abs(_state.FontSize),
+                IsBold: IsBoldFontName(_state.CurrentFont?.BaseFontName),
+                IsMonospace: IsMonospaceFontName(_state.CurrentFont?.BaseFontName)));
             if (!isHidden)
             {
                 _hasLastText = true;
@@ -736,7 +843,7 @@ public static class PdfTextExtractor
                 _formBudget.Invocations++;
                 PdfDict? formRes = MergeResources(doc, resources, doc.ResolveDict(formStream.Dict.GetOrDefault("Resources")));
                 byte[] formBytes = doc.DecodeStream(formStream);
-                var sub = new PageContentInterpreter(doc, formRes, fontCache, runs, warnings, _activeForms, _formBudget, formDepth + 1, _state);
+                var sub = new PageContentInterpreter(doc, formRes, fontCache, runs, warnings, _activeForms, _formBudget, formDepth + 1, _state, pageNumber);
                 sub.Execute(formBytes);
             }
             finally
@@ -967,6 +1074,26 @@ public static class PdfTextExtractor
         }
     }
 
+    private static bool IsBoldFontName(string? fontName)
+    {
+        if (string.IsNullOrEmpty(fontName)) return false;
+        return fontName.Contains("Bold", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Black", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Heavy", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Demi", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Semibold", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsMonospaceFontName(string? fontName)
+    {
+        if (string.IsNullOrEmpty(fontName)) return false;
+        return fontName.Contains("Courier", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Consolas", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Mono", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Menlo", StringComparison.OrdinalIgnoreCase) ||
+               fontName.Contains("Fixed", StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed record PdfTextRun(
         PdfFontInfo? Font,
         byte[] RawBytes,
@@ -974,12 +1101,17 @@ public static class PdfTextExtractor
         SanitizationCategory HiddenCategory,
         string HiddenReason,
         bool IsBreak,
-        string LiteralBreak)
+        string LiteralBreak,
+        int PageNumber = 1,
+        double FontSize = 12.0,
+        bool IsBold = false,
+        bool IsMonospace = false,
+        bool IsPageBreak = false)
     {
         public static PdfTextRun Space() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, " ");
         public static PdfTextRun LineBreak() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, "\n");
         public static PdfTextRun ParagraphBreak() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, "\n\n");
-        public static PdfTextRun PageBreak() => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, "\n\n");
+        public static PdfTextRun PageBreak(int nextPage = 1) => new(null, [], false, SanitizationCategory.InvisiblePdfText, string.Empty, true, "\n\n", PageNumber: nextPage, IsPageBreak: true);
     }
 
     private sealed record GraphicsState
