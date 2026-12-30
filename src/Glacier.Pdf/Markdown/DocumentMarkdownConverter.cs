@@ -97,6 +97,10 @@ public static class DocumentMarkdownConverter
 
         int includedPages = selectedPages.Count > 0 ? selectedPages.Count : (totalPages == 0 && !string.IsNullOrEmpty(body) ? 1 : 0);
         int rawTokens = includedPages > 0 ? includedPages * EstimatedRawPdfTokensPerPage : EstimateTokens(pdfBytes.Length);
+        List<int> imageInputPages = selectedPages
+            .Where(static p => p.RequiresImageInput)
+            .Select(static p => p.PageNumber)
+            .ToList();
 
         return FinalizeResult(
             body,
@@ -106,7 +110,8 @@ public static class DocumentMarkdownConverter
             includedPageCount: includedPages,
             rawTokens: rawTokens,
             options: options,
-            extraction: extraction);
+            extraction: extraction,
+            pagesRequiringImageInput: imageInputPages);
     }
 
     /// <summary>
@@ -451,8 +456,10 @@ public static class DocumentMarkdownConverter
         int includedPageCount,
         int rawTokens,
         DocumentMarkdownOptions options,
-        DocumentExtractionResult extraction)
+        DocumentExtractionResult extraction,
+        IReadOnlyList<int>? pagesRequiringImageInput = null)
     {
+        IReadOnlyList<int> imagePages = pagesRequiringImageInput ?? [];
         string workingBody = body;
         bool truncated = false;
         if (options.MaxCharacters is int maxChars && maxChars > 0 && workingBody.Length > maxChars)
@@ -485,6 +492,12 @@ public static class DocumentMarkdownConverter
             fm.Append("estimated_token_savings_pct: ").AppendLine(savingsPct.ToString("0.0", CultureInfo.InvariantCulture));
             fm.Append("has_remapped_fonts: ").AppendLine(extraction.HasRemappedFonts ? "true" : "false");
             fm.Append("policy_notice_detected: ").AppendLine(extraction.PolicyNoticeDetected ? "true" : "false");
+            if (imagePages.Count > 0)
+            {
+                fm.Append("image_input_pages: [")
+                  .Append(string.Join(", ", imagePages.Select(static p => p.ToString(CultureInfo.InvariantCulture))))
+                  .AppendLine("]");
+            }
             if (truncated)
                 fm.AppendLine("truncated: true");
             fm.AppendLine("---");
@@ -503,6 +516,7 @@ public static class DocumentMarkdownConverter
             EstimatedMarkdownTokens = mdTokens,
             EstimatedRawTokens = rawTokens,
             EstimatedTokenSavingsPercent = savingsPct,
+            PagesRequiringImageInput = imagePages,
             Extraction = extraction,
         };
     }

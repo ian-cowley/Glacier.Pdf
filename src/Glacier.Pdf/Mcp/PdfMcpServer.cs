@@ -335,6 +335,13 @@ public sealed class PdfMcpServer : IDisposable
             w.WriteBoolean("hasRemappedFonts", ext?.HasRemappedFonts ?? false);
             w.WriteBoolean("policyNoticeDetected", ext?.PolicyNoticeDetected ?? false);
 
+            w.WriteStartArray("pagesRequiringImageInput");
+            foreach (int pageNum in md.PagesRequiringImageInput)
+            {
+                w.WriteNumberValue(pageNum);
+            }
+            w.WriteEndArray();
+
             w.WriteStartArray("fonts");
             if (ext is not null)
             {

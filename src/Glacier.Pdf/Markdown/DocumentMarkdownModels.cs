@@ -39,5 +39,7 @@ public sealed class DocumentMarkdownResult
     public int EstimatedMarkdownTokens { get; init; }
     public int EstimatedRawTokens { get; init; }
     public double EstimatedTokenSavingsPercent { get; init; }
+    /// <summary>1-based page numbers flagged as scanned or chart/image-heavy where image input should be retained.</summary>
+    public IReadOnlyList<int> PagesRequiringImageInput { get; init; } = [];
     public DocumentExtractionResult? Extraction { get; init; }
 }

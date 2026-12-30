@@ -68,6 +68,7 @@ public static class PdfTextExtractor
 
         var fontCache = new FontCache();
         var runs = new List<PdfTextRun>();
+        var pageMediaStats = new PageMediaStats[pageNodes.Count];
 
         for (int p = 0; p < pageNodes.Count; p++)
         {
@@ -80,7 +81,10 @@ public static class PdfTextExtractor
             PdfDict? resources = MergeResources(doc, inheritedRes, doc.ResolveDict(pageDict.GetOrDefault("Resources")));
             byte[] contentBytes = ReadPageContents(doc, pageDict);
 
-            var interpreter = new PageContentInterpreter(doc, resources, fontCache, runs, result.Warnings, pageNumber: p + 1);
+            var stats = new PageMediaStats();
+            pageMediaStats[p] = stats;
+
+            var interpreter = new PageContentInterpreter(doc, resources, fontCache, runs, result.Warnings, pageNumber: p + 1, mediaStats: stats);
             interpreter.Execute(contentBytes);
         }
 
@@ -303,7 +307,16 @@ public static class PdfTextExtractor
             string rawPageText = pageTextBuilders.TryGetValue(p, out var psb) ? psb.ToString() : string.Empty;
             string cleanPageText = TextSanitizer.Sanitize(rawPageText, pageSanitizeOpts).SanitizedText;
             List<ExtractedTextLine> pageLines = pageLineBuilders.TryGetValue(p, out var pl) ? pl : [];
-            result.Pages.Add(new ExtractedDocumentPage(p, cleanPageText, pageLines));
+            PageMediaStats stats = pageMediaStats[p - 1];
+            int visibleChars = cleanPageText.Count(static c => !char.IsWhiteSpace(c));
+            (bool needsImage, string? reason) = ClassifyPageImageRequirement(stats.ImageObjectCount, stats.VectorGraphicOpCount, visibleChars);
+            result.Pages.Add(new ExtractedDocumentPage(p, cleanPageText, pageLines)
+            {
+                ImageObjectCount = stats.ImageObjectCount,
+                VectorGraphicOpCount = stats.VectorGraphicOpCount,
+                RequiresImageInput = needsImage,
+                ImageInputReason = reason,
+            });
         }
 
         TextSanitizationResult sanitized = TextSanitizer.Sanitize(
@@ -551,6 +564,35 @@ public static class PdfTextExtractor
         public bool LimitWarned;
     }
 
+    private sealed class PageMediaStats
+    {
+        public int ImageObjectCount;
+        public int VectorGraphicOpCount;
+    }
+
+    private static (bool RequiresImage, string? Reason) ClassifyPageImageRequirement(
+        int imageCount,
+        int vectorOpCount,
+        int visibleChars)
+    {
+        if (imageCount > 0 && visibleChars < 80)
+        {
+            return (true, "scanned_or_image_only_page");
+        }
+
+        if (imageCount >= 2 && visibleChars < 400)
+        {
+            return (true, "image_heavy_page");
+        }
+
+        if (vectorOpCount >= 12)
+        {
+            return (true, "chart_or_vector_heavy_page");
+        }
+
+        return (false, null);
+    }
+
     private sealed class PageContentInterpreter(
         PdfDocumentParser doc,
         PdfDict? resources,
@@ -561,7 +603,8 @@ public static class PdfTextExtractor
         FormBudget? formBudget = null,
         int formDepth = 0,
         GraphicsState? initialState = null,
-        int pageNumber = 1)
+        int pageNumber = 1,
+        PageMediaStats? mediaStats = null)
     {
         private readonly Stack<GraphicsState> _stateStack = new();
         private readonly HashSet<PdfStream> _activeForms = activeForms ?? new HashSet<PdfStream>(ReferenceEqualityComparer.Instance);
@@ -722,6 +765,20 @@ public static class PdfTextExtractor
                         ExecuteFormXObject(xName.Name);
                     }
                     break;
+                case "BI":
+                    if (mediaStats is not null) mediaStats.ImageObjectCount++;
+                    break;
+                case "S":
+                case "s":
+                case "f":
+                case "F":
+                case "f*":
+                case "B":
+                case "B*":
+                case "b":
+                case "b*":
+                    if (mediaStats is not null) mediaStats.VectorGraphicOpCount++;
+                    break;
             }
         }
 
@@ -816,7 +873,13 @@ public static class PdfTextExtractor
             PdfDict? xDict = doc.ResolveDict(resources.GetOrDefault("XObject"));
             if (xDict is null) return;
             if (doc.ResolveStream(xDict.GetOrDefault(xName)) is not PdfStream formStream) return;
-            if (doc.ResolveName(formStream.Dict.GetOrDefault("Subtype")) != "Form") return;
+            string? subtype = doc.ResolveName(formStream.Dict.GetOrDefault("Subtype"));
+            if (subtype == "Image")
+            {
+                if (mediaStats is not null) mediaStats.ImageObjectCount++;
+                return;
+            }
+            if (subtype != "Form") return;
 
             if (formDepth >= PdfLimits.MaxFormDepth)
             {
@@ -843,7 +906,7 @@ public static class PdfTextExtractor
                 _formBudget.Invocations++;
                 PdfDict? formRes = MergeResources(doc, resources, doc.ResolveDict(formStream.Dict.GetOrDefault("Resources")));
                 byte[] formBytes = doc.DecodeStream(formStream);
-                var sub = new PageContentInterpreter(doc, formRes, fontCache, runs, warnings, _activeForms, _formBudget, formDepth + 1, _state, pageNumber);
+                var sub = new PageContentInterpreter(doc, formRes, fontCache, runs, warnings, _activeForms, _formBudget, formDepth + 1, _state, pageNumber, mediaStats);
                 sub.Execute(formBytes);
             }
             finally
