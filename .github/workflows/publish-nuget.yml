@@ -1,0 +1,90 @@
+name: Build, Test, and Publish NuGet
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
+  DOTNET_NOLOGO: true
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Setup NuGet sources
+        run: |
+          dotnet nuget add source "https://nuget.pkg.github.com/${{ github.repository_owner }}/index.json" \
+            --name github-packages \
+            --username "${{ github.actor }}" \
+            --password "${{ secrets.GITHUB_TOKEN }}" \
+            --store-password-in-clear-text
+
+      - name: Restore dependencies
+        run: dotnet restore Glacier.Pdf.slnx
+
+      - name: Build (Release)
+        run: dotnet build Glacier.Pdf.slnx --configuration Release --no-restore
+
+      - name: Run tests
+        run: dotnet test tests/Glacier.Pdf.Tests/Glacier.Pdf.Tests.csproj --configuration Release --no-build --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s
+
+      - name: Pack NuGet package
+        run: dotnet pack src/Glacier.Pdf/Glacier.Pdf.csproj --configuration Release --no-build -o packages
+
+      - name: Publish to GitHub Packages
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        run: dotnet nuget push "packages/*.nupkg" --api-key "${{ secrets.GITHUB_TOKEN }}" --source github-packages --skip-duplicate
+
+      - name: NuGet OIDC Trusted Publishing Login
+        id: nuget-login
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: NuGet/login@v1
+        continue-on-error: true
+        with:
+          user: spuriousbugfix
+
+      - name: Publish to nuget.org
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        env:
+          OIDC_NUGET_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          LEGACY_NUGET_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          EFFECTIVE_KEY="${OIDC_NUGET_KEY:-$LEGACY_NUGET_KEY}"
+          if [ -z "$EFFECTIVE_KEY" ]; then
+            echo "::warning::Neither NuGet OIDC token nor NUGET_API_KEY secret is available; skipping nuget.org push."
+            exit 0
+          fi
+          dotnet nuget push "packages/*.nupkg" --api-key "$EFFECTIVE_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+      - name: Create GitHub Release
+        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: packages/*.nupkg
+          generate_release_notes: true
