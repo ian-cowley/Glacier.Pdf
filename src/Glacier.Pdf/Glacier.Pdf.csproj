@@ -12,7 +12,8 @@
     <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
 
     <PackageId>Glacier.Pdf</PackageId>
-    <Version>1.0.1</Version>
+    <Version>1.1.0</Version>
+    <PackageReleaseNotes>v1.1.0: Pillar 23 PDF-to-Markdown scanned/chart-heavy page triage (RequiresImageInput, ImageInputReason, PagesRequiringImageInput, image_input_pages YAML frontmatter, PdfMcpServer inspect_document field) and >= 35% token-savings regression benchmark gate.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
     <Description>Pure C# .NET 10 Native AOT PDF object/content extractor, corrupt-ToUnicode visual glyph recovery engine (AVX-512 GEMM + Glacier.Graphics), HTML font-face extractor, and document sanitization pipeline.</Description>
