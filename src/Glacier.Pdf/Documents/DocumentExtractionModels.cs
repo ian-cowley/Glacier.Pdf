@@ -81,7 +81,20 @@ public sealed record ExtractedTextLine(
 public sealed record ExtractedDocumentPage(
     int PageNumber,
     string Text,
-    IReadOnlyList<ExtractedTextLine> Lines);
+    IReadOnlyList<ExtractedTextLine> Lines)
+{
+    /// <summary>Number of Image XObjects or inline images referenced on this page.</summary>
+    public int ImageObjectCount { get; init; }
+
+    /// <summary>Number of vector path stroke/fill drawing operators on this page (chart/diagram indicator).</summary>
+    public int VectorGraphicOpCount { get; init; }
+
+    /// <summary>True when this page appears scanned or chart/image-heavy and should retain image input.</summary>
+    public bool RequiresImageInput { get; init; }
+
+    /// <summary>Short machine-readable reason explaining why image input is recommended, if flagged.</summary>
+    public string? ImageInputReason { get; init; }
+}
 
 /// <summary>
 /// Complete extraction, font integrity, and sanitization output returned by <c>Glacier.Pdf</c>.
