@@ -2,8 +2,9 @@
 
 All notable changes to `Glacier.Pdf` are documented here.
 
-## Unreleased
+## v1.1.0 (2026-12-30)
 
+- **Pillar 23 PDF-to-Markdown Triage & Token Gate (`PR #27`, `PR #29`, `PR #31`):** Added scanned/chart-heavy page triage (`RequiresImageInput`, `ImageInputReason`, `PagesRequiringImageInput`, `image_input_pages` YAML frontmatter, `PdfMcpServer` `inspect_document` field), `>= 35%` token-savings regression benchmark gate, and NuGet publish workflow.
 - Added page-level extraction metadata (`ExtractedDocumentPage`, `ExtractedTextLine`, `DocumentExtractionResult.Pages`, `PageCount`) to `PdfTextExtractor` while keeping `ExtractedText` output unchanged.
 - Added zero-Python `DocumentMarkdownConverter` (`Glacier.Pdf.Markdown`) converting PDF (heading/bullet/monospace heuristics, page slicing, token-savings YAML frontmatter), HTML (via `Glacier.Scrape.Extract.HtmlToMarkdownConverter`), CSV/TSV (GFM tables), JSON, XML, and text/Markdown.
 - Added Native AOT stdio MCP server `PdfMcpServer` (`Glacier.Pdf.Mcp`, protocol `2024-11-05`) with `convert_to_markdown`, `inspect_document`, `sanitize_text`, and `ping` tools, plus directory and symlink containment checks (`--allow-any-path` opt-in).
